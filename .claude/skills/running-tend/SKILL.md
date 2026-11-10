@@ -169,6 +169,10 @@ Rerun only runs on the PR's current head. The CI workflows' concurrency groups
 are keyed by PR number with `cancel-in-progress`, so rerunning an older head's
 run cancels the current head's run in that workflow.
 
+Rerun only runs on the PR's current head. The CI workflows' concurrency groups
+are keyed by PR number with `cancel-in-progress`, so rerunning an older head's
+run cancels the current head's run in that workflow.
+
 The codecov-failure dismissal pattern is different and remains correct:
 `AGENTS.md` requires explicit user approval before merging with failing
 `codecov/patch`, so dismissing the approval until the coverage gap is
