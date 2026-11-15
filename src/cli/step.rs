@@ -758,6 +758,7 @@ refuses), unless `--commit` is passed.
 - **Target is a worktree outside this relocation** — relocate or remove that worktree first
 - **Unresolved conflicts** (with `--commit`) — resolve them first
 - **Detached HEAD** — no branch to compute expected path
+- **Running processes** (macOS, Linux) — a dev server, agent, or shell stands inside it; stop them and rerun `wt step relocate`
 "#)]
     Relocate {
         /// Worktrees to relocate (defaults to all mismatched)
