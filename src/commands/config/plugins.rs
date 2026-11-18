@@ -193,11 +193,8 @@ enum ClaudeHook {
     PreToolUse {},
     PermissionRequest(PermissionRequest),
     Stop {},
-<<<<<<< HEAD
     StopFailure {},
-=======
     SessionStart {},
->>>>>>> a2308a8be (feat(plugins): report worktree problems at Claude session start)
     SessionEnd {},
     WorktreeCreate {
         name: String,
@@ -281,28 +278,10 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
             set_marker(&project_dir, None);
             Ok(())
         }
-<<<<<<< HEAD
-=======
         ClaudeHook::SessionStart {} => {
-            if let Ok(findings) = Repository::at(&project_dir)
-                .and_then(|repo| crate::commands::step::doctor::diagnose(&repo))
-                && !findings.is_empty()
-            {
-                let lines: Vec<String> = findings.iter().map(|f| f.summary()).collect();
-                let _ = print_json(&serde_json::json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart",
-                        "additionalContext": format!(
-                            "wt step doctor found worktree problems in this repository:\n{}",
-                            lines.join("\n")
-                        ),
-                    }
-                }));
-            }
+            print_doctor_context(&project_dir);
             Ok(())
         }
-        ClaudeHook::SessionEnd {} => set_marker(&project_dir, None),
->>>>>>> a2308a8be (feat(plugins): report worktree problems at Claude session start)
         ClaudeHook::PermissionRequest(request) => {
             // A payload `wt` can't resolve, such as a `cwd` in no repository,
             // declines, leaving the dialog.
@@ -358,6 +337,28 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
             ]))?;
             Ok(())
         }
+    }
+}
+
+/// Prints `wt step doctor`'s findings for the repository at `dir` as
+/// `SessionStart` context, one line per finding with its fix command. Claude
+/// Code and Codex read the same shape. A clean repository, a directory in no
+/// repository, or an error prints nothing.
+pub(super) fn print_doctor_context(dir: &Path) {
+    if let Ok(findings) =
+        Repository::at(dir).and_then(|repo| crate::commands::step::doctor::diagnose(&repo))
+        && !findings.is_empty()
+    {
+        let lines: Vec<String> = findings.iter().map(|f| f.summary()).collect();
+        let _ = print_json(&serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": format!(
+                    "wt step doctor found worktree problems in this repository:\n{}",
+                    lines.join("\n")
+                ),
+            }
+        }));
     }
 }
 
