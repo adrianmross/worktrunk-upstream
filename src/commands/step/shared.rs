@@ -275,7 +275,7 @@ fn list_ignored_entries(
         "--directory",
     ];
     let output = Cmd::new("git")
-        .args(&args)
+        .args(args)
         .current_dir(worktree_path)
         .context(context)
         .scrub_git_discovery_env()

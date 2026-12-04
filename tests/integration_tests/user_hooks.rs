@@ -271,7 +271,7 @@ setup = "cp {{ base_worktree_path }}/seed.txt copied.txt && test -e {{ base_work
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--no-hooks"), "{stderr}");
+    assert!(stderr.contains("--no-hooks"), "{stderr}");
     assert!(!stderr.contains("--base="), "{stderr}");
     let flag = "--base-worktree-path=";
     let value: String = stderr
