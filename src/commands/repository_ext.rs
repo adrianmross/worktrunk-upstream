@@ -6,7 +6,7 @@ use color_print::cformat;
 use worktrunk::config::StageMode;
 use worktrunk::git::{
     BranchDeletionMode, GitError, IntegrationReason, RefSnapshot, Repository, WorkingTree,
-    WorktreeInfo, parse_porcelain_z, parse_untracked_files,
+    WorktreeInfo, parse_porcelain_z, parse_untracked_files, path_dir_name,
 };
 use worktrunk::path::format_path_for_display;
 use worktrunk::styling::{eprintln, format_with_gutter, hint_message, warning_message};
@@ -116,8 +116,8 @@ impl RepositoryCliExt for Repository {
             Some(wts) => wts,
             None => self.list_worktrees()?,
         };
-        // Primary worktree path: prefer default branch's worktree, fall back to first
-        // worktree, then repo base for bare repos with no worktrees.
+        // Primary worktree path, or the repo base for a bare repo with no
+        // worktree on the default branch.
         let primary_path = self.home_path()?;
 
         // Reuse caller's snapshot when present; otherwise capture once for
@@ -144,8 +144,8 @@ impl RepositoryCliExt for Repository {
                 /// carried into the plan for execution-time pruning. `None`
                 /// when the branch has no worktree entry at all, which is also
                 /// the only case with no sibling to check — a branch that has
-                /// one resolves to `Worktree` above, or, named as a `Branch`
-                /// target, errors.
+                /// one resolves to `Worktree` above, or, named as a
+                /// [`RemoveTarget::BranchOnly`] target, errors.
                 pruned_from: Option<PathBuf>,
                 branch: String,
             },
@@ -278,6 +278,24 @@ impl RepositoryCliExt for Repository {
             && !self.worktree_at(path).is_linked()?
         {
             return Err(GitError::CannotRemoveMainWorktree.into());
+        }
+
+        // `--force` waives this worktree's changes, never another checkout's,
+        // and an ignored nested checkout is invisible to the dirty gate.
+        if let Resolved::Worktree {
+            ref path,
+            ref branch,
+            ..
+        } = resolved
+            && let Some(nested) = self.worktree_nested_in(path)?
+        {
+            return Err(GitError::WorktreeContainsWorktree {
+                name: branch
+                    .clone()
+                    .unwrap_or_else(|| path_dir_name(path).to_string()),
+                nested,
+            }
+            .into());
         }
 
         // Phase 3: Branch-level validation (applies to ALL paths).
@@ -420,10 +438,7 @@ impl RepositoryCliExt for Repository {
 
         // Capture commit SHA before removal for post-remove hook template variables.
         // This ensures {{ commit }} references the removed worktree's state.
-        let removed_commit = target_wt
-            .run_command(&["rev-parse", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_string());
+        let removed_commit = target_wt.head_sha()?;
 
         // No `.config/wt.toml` snapshot: `pre-remove` / `post-remove` were
         // selected and frozen into the `ApprovedHookPlan` at the gate

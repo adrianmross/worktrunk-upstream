@@ -72,8 +72,9 @@
 //!   - `%H` full SHA, `%h` abbreviated SHA, `%ct` committer date (Unix
 //!     epoch), `%T` tree SHA, `%s` subject (first line of message).
 //!
-//! SHAs come from #4 (worktree HEADs) ∪ #5 (branch tips), deduplicated.
-//! Argv length scales with N — Linux `ARG_MAX` (~128 KB) bounds the
+//! SHAs come from #4 (worktree HEADs) ∪ #5 (branch tips) ∪ remote-branch
+//! tips (with `--remotes`). Repeats stay in argv; git collapses them in its
+//! output. Argv length scales with N — Linux `ARG_MAX` (~128 KB) bounds the
 //! unchunked form at roughly 3,000 SHAs.
 //!
 //! What each field feeds:
@@ -94,8 +95,9 @@
 //! each commit object to read its timestamp anyway, so the extra bytes add no
 //! measurable latency to the round trip. Without this batch you'd be forking
 //! `git log -1` (and `rev-parse ^{tree}`) per SHA later — same data, N forks
-//! instead of one. The full `(timestamp, subject)` map is handed to the
-//! post-skeleton loop that populates `ListItem.commit` directly.
+//! instead of one. The full `(short_sha, timestamp, subject)` map feeds the
+//! pre-skeleton `%h` fold and the post-skeleton loop that populates
+//! `ListItem.commit`.
 //!
 //! When the batch fails (e.g., a listed SHA was deleted mid-run), the
 //! failure is surfaced once and Age/Message cells render placeholders for
@@ -345,6 +347,7 @@
 //! | `is-ancestor/` | `git::repository::sha_cache` | `{base_sha}-{head_sha}.json` | Never — content-addressed |
 //! | `has-added-changes/` | `git::repository::sha_cache` | `{branch_sha}-{target_sha}.json` | Never — content-addressed |
 //! | `diff-stats/` | `git::repository::sha_cache` | `{base_sha}-{head_sha}.json` | Never — content-addressed |
+//! | `merge-add-stats/` | `git::repository::sha_cache` | `{target_sha}-{branch_sha}.json` | Never — content-addressed |
 //! | `ahead-behind/` | `git::repository::sha_cache` | `{base_sha}-{head_sha}.json` | Never — content-addressed |
 //! | `merge-base/` | `git::repository::sha_cache` | `{sha1}-{sha2}.json` (sorted) | Never — content-addressed |
 //! | `ci-status/` | `commands::list::ci_status::cache` | `{branch}.json` | TTL 30–60s + HEAD SHA check |
@@ -372,7 +375,7 @@
 //! | `WouldMergeAdd` | `sha_cache` (merge-add-probe) |
 //! | `IsAncestor` | `sha_cache` (is-ancestor) |
 //! | `HasFileChanges` | `sha_cache` (has-added-changes) |
-//! | `BranchDiff` | `sha_cache` (diff-stats, skipped when sparse checkout is active) |
+//! | `BranchDiff` | `sha_cache` (merge-add-stats; diff-stats for the three-dot fallback on a conflicting merge; both skipped when sparse checkout is active) |
 //! | `AheadBehind`, `Upstream` | `sha_cache` (ahead-behind for counts, merge-base for the orphan check); on a cold cache both columns are pre-filled from `for-each-ref %(ahead-behind:SHA)` walks — one against the default branch (`^↕`, in `RefSnapshot::capture_ahead_behind`) and one per unique upstream SHA (`Remote⇅`, in `Repository::prime_upstream_ahead_behind_cache`) |
 //! | `CiStatus` | `ci_status::cache` |
 //! | `SummaryGenerate` | `summary` |
@@ -500,6 +503,7 @@ struct TableRenderPlan {
     header: String,
     rows: Vec<String>,
     summary: String,
+    shown_explanations: Option<(std::path::PathBuf, super::ShownExplanations)>,
 }
 
 impl TableRenderPlan {
@@ -517,6 +521,9 @@ impl TableRenderPlan {
             table.finalize(self.rows, self.summary)?;
         } else {
             print_buffered_table(&self.header, &self.rows, &self.summary);
+        }
+        if let Some((path, shown)) = self.shown_explanations {
+            worktrunk::cache::write_json(&path, &shown);
         }
         Ok(false)
     }
@@ -587,6 +594,15 @@ pub struct CollectOptions {
     /// plain ref snapshot and let per-row tasks fall back to per-pair
     /// queries. `None` when capture failed (degraded mode).
     pub snapshot: Option<std::sync::Arc<worktrunk::git::RefSnapshot>>,
+
+    /// Whether this invocation needs per-file mtimes (schema 2 JSON's
+    /// `worktree.modified_at`). Only JSON output reads it — the list path
+    /// and the statusline's schema 2 JSON; table, text statusline and
+    /// picker renders leave it off, so they never pay the
+    /// `--untracked-files=all` query or the mtime stat loop in
+    /// `compute_working_tree_diff`. `false` unless the caller sets it (see
+    /// `collect()`).
+    pub needs_mtime: bool,
 }
 
 impl CollectOptions {
@@ -615,6 +631,7 @@ impl CollectOptions {
             default_branch: None,
             integration_targets: None,
             snapshot: None,
+            needs_mtime: false,
         }
     }
 }
@@ -911,10 +928,16 @@ fn format_drain_timeout_diag(
 /// - [`RenderTarget::Json`]: collects silently and returns data without
 ///   writing to stdout. Used by `--format=json` and the picker (which has its
 ///   own progressive UI driven via `ShowConfig::Resolved::progressive_handler`).
+///
+/// `needs_mtime` is true only when the caller reads per-file mtimes (schema 2
+/// JSON's `worktree.modified_at`). When false, the working-tree diff task
+/// skips the mtime stat loop and every porcelain query in the invocation uses
+/// `--untracked-files=normal` instead of `all`.
 pub fn collect(
     repo: &Repository,
     show_config: ShowConfig,
     render_target: RenderTarget,
+    needs_mtime: bool,
 ) -> anyhow::Result<Option<super::model::ListData>> {
     // `wt list`'s merge and conflict probes write ephemeral Git objects
     // (`write-tree`, `commit-tree`, `merge-tree --write-tree`) that nothing
@@ -1166,22 +1189,17 @@ pub fn collect(
     // - Normal repos: the main worktree (repo root)
     // - Bare repos: the default branch's worktree
     //
-    // `None` when no worktree can be the main one — a bare repo with no linked
-    // worktrees, and the degenerate case where every registration is prunable.
-    // Rows can still exist there (branch-only rows under `--branches`), so this
-    // is a normal answer rather than an error: no row is flagged main, and path
-    // shortening falls back to the repo root, which no row uses because a
-    // branch-only row has no path.
+    // `None` when a bare repo has no worktree on the default branch — none at
+    // all, or every one detached or on another branch. That is a normal answer
+    // rather than an error: no row is flagged main, and paths are shortened
+    // relative to the repo root, where `home_path()` also lands.
     let primary_id = repo.primary_worktree()?.as_ref().map(WorktreeId::new);
     let (main_worktree_path, main_worktree_id) = {
-        let main = primary_id
-            .as_ref()
-            .and_then(|id| {
-                worktree_subjects
-                    .iter()
-                    .find(|(_, worktree_ref)| worktree_ref.id() == id)
-            })
-            .or_else(|| worktree_subjects.iter().find(|(wt, _)| !wt.is_prunable()));
+        let main = primary_id.as_ref().and_then(|id| {
+            worktree_subjects
+                .iter()
+                .find(|(_, worktree_ref)| worktree_ref.id() == id)
+        });
         match main {
             Some((wt, worktree_ref)) => (wt.path.clone(), Some(worktree_ref.id().clone())),
             None => (repo.repo_path()?.to_path_buf(), None),
@@ -1194,12 +1212,14 @@ pub fn collect(
     // Phase 3: Batch fetch commit details (timestamp + subject) for all SHAs
     // from worktrees + branches. The returned map is the single canonical
     // source of commit details — sorting below and post-skeleton item
-    // population both read from it. A batch failure is surfaced as a
-    // warning and degrades to empty-cell placeholders (no hidden per-SHA
-    // recovery forks).
+    // population both read from it. A SHA git couldn't read (a HEAD naming
+    // an absent object) is omitted from the map and gets its own warning, so
+    // only its rows go without details; a whole-batch failure is surfaced as
+    // a warning and degrades every row to empty-cell placeholders (no hidden
+    // per-SHA recovery forks).
     //
-    // Filter out null OIDs from unborn branches — a single null OID would cause
-    // `git log --no-walk` to fail for ALL shas in the batch.
+    // Null OIDs from unborn branches have no commit to read and are expected,
+    // so they stay out of the batch and out of the missing-object warning.
     let all_shas: Vec<&str> = worktrees
         .iter()
         .map(|wt| wt.head.as_str())
@@ -1215,15 +1235,36 @@ pub fn collect(
         )
         .filter(|sha| *sha != worktrunk::git::NULL_OID)
         .collect();
-    let commit_details_map = repo.commit_details_many(&all_shas).unwrap_or_else(|err| {
-        // Surface git's actual stderr (when available via the typed leaf)
-        // rather than our `CommandError` summary.
-        let detail = err.display_message();
-        emit_warning(
-            warning_message(cformat!("Failed to batch-fetch commit details: {detail}")).to_string(),
-        );
-        std::collections::HashMap::new()
-    });
+    let commit_details_map = match repo.commit_details_many(&all_shas) {
+        Ok(map) => {
+            let mut missing: Vec<&str> = all_shas
+                .iter()
+                .copied()
+                .filter(|sha| !map.contains_key(*sha))
+                .collect();
+            missing.sort_unstable();
+            missing.dedup();
+            for sha in missing {
+                emit_warning(
+                    warning_message(cformat!(
+                        "Commit <bold>{sha}</> not found in repository; its rows show no commit details"
+                    ))
+                    .to_string(),
+                );
+            }
+            map
+        }
+        Err(err) => {
+            // Surface git's actual stderr (when available via the typed leaf)
+            // rather than our `CommandError` summary.
+            let detail = err.display_message();
+            emit_warning(
+                warning_message(cformat!("Failed to batch-fetch commit details: {detail}"))
+                    .to_string(),
+            );
+            std::collections::HashMap::new()
+        }
+    };
 
     // Sort worktrees: current first, main second, then by timestamp descending
     let sorted_worktrees = sort_worktrees_with_cache(
@@ -1527,7 +1568,8 @@ pub fn collect(
 
     // Single-line invariant: with no detectable width, an unlimited width
     // keeps rows untruncated rather than wrapping at a guessed width
-    let max_width = terminal_width().unwrap_or(usize::MAX);
+    let width = terminal_width();
+    let max_width = width.unwrap_or(usize::MAX);
 
     // Create collection options from the planned task set. `integration_targets`
     // is patched in after the parallel phase below extracts it — at this
@@ -1540,6 +1582,7 @@ pub fn collect(
         default_branch: default_branch.clone(),
         integration_targets: None,
         snapshot: None,
+        needs_mtime,
     };
 
     // Track expected results per item - populated as spawns are queued
@@ -2124,20 +2167,38 @@ pub fn collect(
 
     let timed_out_count = errors.iter().filter(|e| e.is_timeout()).count();
 
-    let table_render = render_table.then(|| TableRenderPlan {
-        progressive_table,
-        header: layout.format_header_line(),
-        rows: all_items
-            .iter()
-            .map(|item| layout.format_list_item_line(item, placeholder))
-            .collect(),
-        summary: super::format_summary_message(
+    let table_render = render_table.then(|| {
+        let cache_path = (width.is_some()
+            && layout
+                .columns
+                .iter()
+                .any(|column| column.kind == super::columns::ColumnKind::Status))
+        .then(|| super::status_explanations_path(repo));
+        let previous: super::ShownExplanations = cache_path
+            .as_deref()
+            .and_then(worktrunk::cache::read_json)
+            .unwrap_or_default();
+        let mut shown = previous.clone();
+        let summary = super::format_summary_message(
             &all_items,
             show_branches || show_remotes,
             &layout.hidden_columns,
             timed_out_count,
-            None,
-        ),
+            cache_path.as_ref().map(|_| &mut shown),
+            width,
+        );
+        TableRenderPlan {
+            progressive_table,
+            header: layout.format_header_line(),
+            rows: all_items
+                .iter()
+                .map(|item| layout.format_list_item_line(item, placeholder))
+                .collect(),
+            summary,
+            shown_explanations: cache_path
+                .filter(|_| previous != shown)
+                .map(|path| (path, shown)),
+        }
     });
 
     if let Some(table_render) = table_render
@@ -2250,7 +2311,7 @@ where
 /// Uses the pre-fetched commit-details map for efficiency.
 ///
 /// `main_worktree_id` is `None` when the repo has no main worktree (a bare repo
-/// with no linked worktrees); the middle tier is then simply empty.
+/// with no worktree on the default branch); the middle tier is then simply empty.
 fn sort_worktrees_with_cache<'a>(
     mut worktrees: Vec<(&'a WorktreeInfo, WorktreeRef)>,
     main_worktree_id: Option<&WorktreeId>,

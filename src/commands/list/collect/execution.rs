@@ -211,7 +211,7 @@ pub(super) fn seed_skipped_task_defaults(item: &mut ListItem, kind: TaskKind) {
             if let Some(data) = item.worktree_data_mut() {
                 // `Some(None)` = "task did not run, fall back to the
                 // committed-HEAD merge-tree check" — matches the semantics
-                // of a clean working tree under `--full`.
+                // of a clean working tree.
                 data.has_working_tree_conflicts = Some(None);
             }
         }
@@ -285,8 +285,7 @@ pub(super) fn seed_prunable_item(item: &mut ListItem) {
 ///   directly here would leave it stuck behind whatever task happens to
 ///   complete first.
 ///
-/// Task preconditions (unborn branch, missing llm_command) are
-/// enforced here — not in callers. This function is called from both
+/// Task preconditions (unborn branch) are enforced here — not in callers. This function is called from both
 /// `collect()` and `populate_item()`, so guards must live here to cover all
 /// entry points.
 ///
@@ -355,6 +354,7 @@ pub fn work_items_for_worktree(
         default_branch: options.default_branch.clone(),
         integration_targets: options.integration_targets.clone(),
         snapshot: options.snapshot.clone(),
+        needs_mtime: options.needs_mtime,
     };
 
     let has_commits = item.head() != worktrunk::git::NULL_OID;
@@ -444,6 +444,7 @@ pub fn work_items_for_branch(
         default_branch: options.default_branch.clone(),
         integration_targets: options.integration_targets.clone(),
         snapshot: options.snapshot.clone(),
+        needs_mtime: options.needs_mtime,
     };
 
     let mut items = Vec::with_capacity(11);

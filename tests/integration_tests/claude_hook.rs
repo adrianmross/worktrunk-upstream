@@ -332,3 +332,72 @@ fn test_codex_hook_session_start_reports_doctor_findings(mut repo: TestRepo) {
     let stop = serde_json::json!({"hook_event_name": "Stop", "cwd": root});
     assert_eq!(run_codex_hook(&repo, &outside, stop), "");
 }
+
+/// `WorktreeCreate` prints the worktree's resolved path. Claude Code refuses a
+/// hook answer that goes through a symlink inside the project, so a
+/// `worktree-path` under a symlinked directory in the repository must not
+/// reach it in templated form (#4812).
+#[cfg(unix)]
+#[rstest]
+fn test_claude_hook_worktree_create_resolves_symlink(repo: TestRepo) {
+    let root = repo.root_path().to_path_buf();
+    let target = repo.home_path().join("real-worktrees");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, root.join(".worktrees")).unwrap();
+    repo.write_test_config(
+        r#"worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
+"#,
+    );
+
+    let payload = r#"{"hook_event_name":"WorktreeCreate","name":"agent-task"}"#;
+    let created = run_hook(&repo, &root, &root, payload);
+    assert!(created.status.success(), "{created:?}");
+    let printed = stdout(&created);
+    let printed = Path::new(printed.trim_end());
+    let expected = dunce::canonicalize(target.join("agent-task")).unwrap();
+    assert_eq!(printed, expected);
+}
+
+/// `WorktreeCreate` creates in the repository of the payload's `cwd`, where
+/// the session is working, not in `CLAUDE_PROJECT_DIR`, where it launched: a
+/// session that launched elsewhere and entered one of this repository's
+/// worktrees creates beside it (#4979).
+#[rstest]
+fn test_claude_hook_worktree_create_follows_cwd(mut repo: TestRepo) {
+    let feature = repo.add_worktree("feature");
+    let launch = repo.home_path().join("launch");
+    std::fs::create_dir_all(&launch).unwrap();
+    let payload = serde_json::json!({
+        "hook_event_name": "WorktreeCreate",
+        "name": "agent-task",
+        "cwd": feature,
+    });
+
+    let created = run_hook(&repo, &feature, &launch, &payload.to_string());
+    assert!(created.status.success(), "{created:?}");
+    let path = stdout(&created);
+    let path = Path::new(path.trim_end());
+    assert!(path.join(".git").exists(), "no worktree at {path:?}");
+    assert!(path.ends_with("repo.agent-task"), "{path:?}");
+}
+
+/// A payload `cwd` in no repository, as after a shell `cd` out of the
+/// repository, falls back to `CLAUDE_PROJECT_DIR` rather than failing (#3453).
+#[rstest]
+fn test_claude_hook_worktree_create_cwd_outside_repo(repo: TestRepo) {
+    let root = repo.root_path().to_path_buf();
+    let outside = repo.home_path().join("papers");
+    std::fs::create_dir_all(&outside).unwrap();
+    let payload = serde_json::json!({
+        "hook_event_name": "WorktreeCreate",
+        "name": "agent-task",
+        "cwd": outside,
+    });
+
+    let created = run_hook(&repo, &outside, &root, &payload.to_string());
+    assert!(created.status.success(), "{created:?}");
+    let path = stdout(&created);
+    let path = Path::new(path.trim_end());
+    assert!(path.join(".git").exists(), "no worktree at {path:?}");
+    assert!(path.ends_with("repo.agent-task"), "{path:?}");
+}

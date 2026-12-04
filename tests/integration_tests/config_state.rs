@@ -1134,8 +1134,8 @@ fn test_state_clear_marker_all_empty(repo: TestRepo) {
     assert_snapshot!(String::from_utf8_lossy(&output.stderr), @"[2m○[22m No markers to clear");
 }
 
-/// `marker set`/`marker clear` run unconditionally from the Claude Code,
-/// Codex, and Gemini plugin hooks (`UserPromptSubmit`, `Stop`, `SessionEnd`,
+/// `marker set`/`marker clear` run unconditionally from the Codex, OpenCode,
+/// Pi, and oh-my-pi plugin hooks (`UserPromptSubmit`, `Stop`, `SessionEnd`,
 /// …), whether or not the session's directory is inside a git repository.
 /// Outside a repository, both must no-op silently — exit 0, nothing on
 /// stdout or stderr — rather than the pre-fix behavior of printing
@@ -1451,10 +1451,7 @@ fn test_state_clear_all_empty(repo: TestRepo) {
 fn test_state_clear_all_comprehensive(repo: TestRepo) {
     // Set up various state
     // Previous branch
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     // Marker (using JSON format)
     repo.set_marker("main", "🚧");
@@ -1503,15 +1500,7 @@ fn test_state_clear_all_comprehensive(repo: TestRepo) {
     ");
 
     // Verify everything was cleared
-    assert!(
-        repo.git_command()
-            .args(["config", "--get", "worktrunk.history"])
-            .run()
-            .unwrap()
-            .status
-            .code()
-            == Some(1)
-    ); // Not found
+    assert_eq!(repo.switch_previous(), None);
     assert!(
         repo.git_command()
             .args(["config", "--get", "worktrunk.state.main.marker"])
@@ -1603,10 +1592,7 @@ fn clear_all_with_stdin(repo: &TestRepo, input: &str) -> std::process::Output {
 /// nothing is cleared.
 #[rstest]
 fn test_state_clear_all_prompt_declines(repo: TestRepo) {
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     let mut cmd = repo.wt_command();
     cmd.args(["config", "state", "clear"]);
@@ -1616,23 +1602,13 @@ fn test_state_clear_all_prompt_declines(repo: TestRepo) {
     assert_snapshot!(String::from_utf8_lossy(&output.stderr), @"[36m❯[39m Clear all stored state, including branch markers and vars? [1m[y/N/?][22m [2m○[22m Clear cancelled");
 
     // Previous branch must survive the declined prompt.
-    assert!(
-        repo.git_command()
-            .args(["config", "--get", "worktrunk.history"])
-            .run()
-            .unwrap()
-            .status
-            .success()
-    );
+    assert_eq!(repo.switch_previous().as_deref(), Some("feature"));
 }
 
 /// Answering `y` at the prompt clears everything (covers the accepted branch).
 #[rstest]
 fn test_state_clear_all_prompt_accepts(repo: TestRepo) {
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     let output = clear_all_with_stdin(&repo, "y\n");
     assert!(output.status.success());
@@ -1641,14 +1617,9 @@ fn test_state_clear_all_prompt_accepts(repo: TestRepo) {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !repo
-            .git_command()
-            .args(["config", "--get", "worktrunk.history"])
-            .run()
-            .unwrap()
-            .status
-            .success(),
+    assert_eq!(
+        repo.switch_previous(),
+        None,
         "previous branch should be cleared after accepting"
     );
 }
@@ -1755,10 +1726,7 @@ fn test_state_cache_pr_number_ratchet(repo: TestRepo) {
 #[rstest]
 fn test_state_cache_clear_with_entries(repo: TestRepo) {
     // Seed every regenerable cache category.
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
     write_ci_cache(
         &repo,
         "feature",
@@ -1794,23 +1762,15 @@ fn test_state_cache_clear_preserves_authoritative(repo: TestRepo) {
         .args(["config", "worktrunk.state.main.vars.env", "staging"])
         .run()
         .unwrap();
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     let output = wt_state_cmd(&repo, "cache", "clear", &[]).output().unwrap();
     assert!(output.status.success());
 
     // Regenerable: previous branch is cleared.
-    assert!(
-        !repo
-            .git_command()
-            .args(["config", "--get", "worktrunk.history"])
-            .run()
-            .unwrap()
-            .status
-            .success(),
+    assert_eq!(
+        repo.switch_previous(),
+        None,
         "previous branch (cache) should be cleared"
     );
     // Authoritative: marker and var survive.
@@ -1987,10 +1947,7 @@ fn test_state_get_comprehensive(repo: TestRepo) {
         .unwrap();
 
     // Set up previous branch
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     // Set up branch markers (JSON format with timestamps for deterministic age)
     repo.git_command()
@@ -2104,10 +2061,7 @@ fn test_state_get_json_comprehensive(repo: TestRepo) {
         .unwrap();
 
     // Set up previous branch
-    repo.git_command()
-        .args(["config", "worktrunk.history", "feature"])
-        .run()
-        .unwrap();
+    repo.set_switch_previous("feature");
 
     // Set up branch markers (JSON format with timestamps)
     repo.git_command()
@@ -2274,6 +2228,7 @@ fn test_state_get_json_with_logs(repo: TestRepo) {
               "size": "<SIZE>",
               "modified_at": "<MTIME>",
               "branch": null,
+              "head": null,
               "source": "internal",
               "hook_type": null,
               "name": "remove"
@@ -2284,6 +2239,7 @@ fn test_state_get_json_with_logs(repo: TestRepo) {
               "size": "<SIZE>",
               "modified_at": "<MTIME>",
               "branch": "feature",
+              "head": null,
               "source": "user",
               "hook_type": "post-start",
               "name": "npm"
@@ -2796,7 +2752,28 @@ fn test_vars_invalid_key(repo: TestRepo) {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert_snapshot!(String::from_utf8_lossy(&output.stderr), @r#"[31m✗[39m [31mInvalid key "foo.bar": keys must contain only letters, digits, and hyphens[39m"#);
+    assert_snapshot!(String::from_utf8_lossy(&output.stderr), @r#"[31m✗[39m [31mInvalid key "foo.bar": keys must start with a lowercase letter and contain only lowercase letters, digits, and hyphens[39m"#);
+}
+
+/// Git lowercases config variable names, so a mixed-case key would read back
+/// under a name templates don't reference (`{{ vars.Ticket }}` renders empty),
+/// and a leading digit is not a valid git config name at all.
+#[rstest]
+#[case::uppercase("Ticket=ABC")]
+#[case::leading_digit("1st=ABC")]
+fn test_vars_set_rejects_keys_git_cannot_store_verbatim(repo: TestRepo, #[case] arg: &str) {
+    let output = wt_state_cmd(&repo, "vars", "set", &[arg]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("keys must start with a lowercase letter"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let output = wt_state_cmd(&repo, "vars", "list", &["--format=json"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
 }
 
 #[rstest]
@@ -3158,6 +3135,228 @@ fn test_logs_get_json_internal_op_structure(repo: TestRepo) {
     assert_eq!(hook["hook_type"], serde_json::Value::Null);
     assert_eq!(hook["name"], "remove");
     assert_eq!(hook["branch"], "feature");
+    assert_eq!(hook["head"], serde_json::Value::Null);
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+fn test_logs_get_json_reads_head_from_native_path(repo: TestRepo) {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let log_dir = repo.root_path().join(".git/wt/logs");
+    let relative =
+        Path::new("main/user/post-start").join(OsString::from_vec(b"raw-\xff.log".to_vec()));
+    write_log_at(&log_dir, &relative, "output");
+    let head = repo.head_sha();
+    std::fs::write(log_dir.join(&relative).with_extension("log.head"), &head).unwrap();
+
+    let logs = read_json_logs(&repo);
+    assert_eq!(logs["hook_output"][0]["head"], head);
+}
+
+/// The runner and both kinds of step retain the hook's starting commit.
+#[rstest]
+#[case::branch_with_tag(false, None)]
+#[case::detached(true, None)]
+#[case::commit_override(false, Some("template-override"))]
+fn test_background_hook_records_starting_oid(
+    mut repo: TestRepo,
+    #[case] detached: bool,
+    #[case] commit_override: Option<&str>,
+) {
+    let worktree = repo.add_feature();
+    let head = repo.git_output(&["rev-parse", "refs/heads/feature"]);
+    let main = repo.head_sha();
+    assert_ne!(head, main);
+    let (log_label, branch) = if detached {
+        repo.detach_head_in_worktree("feature");
+        ("HEAD", serde_json::Value::Null)
+    } else {
+        // Bare rev-parse would resolve this annotated tag over the branch.
+        repo.run_git(&["tag", "-a", "feature", "-m", "shadow branch", &main]);
+        ("feature", serde_json::json!("feature"))
+    };
+    repo.write_test_config(
+        r#"post-start = [
+    "git commit --allow-empty -m advance",
+    { recorded = "echo {{ commit }}", also = "echo {{ commit }}" },
+]"#,
+    );
+    let mut command = repo.wt_command();
+    command
+        .current_dir(&worktree)
+        .args(["hook", "post-start", "--yes"]);
+    if let Some(value) = commit_override {
+        command.arg(format!("--commit={value}"));
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let log_dir = crate::common::resolve_git_common_dir(repo.root_path()).join("wt/logs");
+    for name in ["recorded", "also"] {
+        let path = log_dir.join(hook_log_rel_path(log_label, "user", "post-start", name));
+        crate::common::wait_for_file_content(&path);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            commit_override.unwrap_or(&head)
+        );
+    }
+    assert_ne!(repo.head_sha_in(&worktree), head);
+
+    let logs = read_json_logs(&repo);
+    let entries = logs["hook_output"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    for entry in entries {
+        assert_eq!(entry["head"], head, "{entry}");
+        assert_eq!(entry["branch"], branch, "{entry}");
+    }
+}
+
+/// Sidecar failures in either process are diagnosed and the hook still runs.
+#[rstest]
+fn test_hook_log_sidecar_failure_still_runs_the_hook(repo: TestRepo) {
+    repo.write_test_config(r#"post-start = "echo recorded""#);
+    let log_dir = crate::common::resolve_git_common_dir(repo.root_path())
+        .join("wt/logs/main/user/post-start");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir(log_dir.join("runner.log.head")).unwrap();
+    std::fs::create_dir(log_dir.join("cmd-0.log.head")).unwrap();
+
+    let output = repo
+        .wt_command()
+        .env("RUST_LOG", "debug")
+        .args(["hook", "post-start", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("failed to record hook log head"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("runner.log.head"), "{stderr}");
+
+    let step_log = log_dir.join("cmd-0.log");
+    crate::common::wait_for_file_content(&step_log);
+    assert_eq!(
+        std::fs::read_to_string(&step_log).unwrap().trim(),
+        "recorded"
+    );
+    let runner = std::fs::read_to_string(log_dir.join("runner.log")).unwrap();
+    assert!(
+        runner.contains("failed to record hook log head"),
+        "{runner}"
+    );
+    assert!(runner.contains("cmd-0.log.head"), "{runner}");
+
+    let logs = read_json_logs(&repo);
+    let entries = logs["hook_output"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for entry in entries {
+        assert_eq!(entry.get("head"), Some(&serde_json::Value::Null), "{entry}");
+    }
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_removal_logs_record_the_removed_commit(mut repo: TestRepo, #[case] detached: bool) {
+    repo.write_test_config(r#"post-remove = "echo {{ commit }}""#);
+    let worktree = repo.add_feature();
+    let head = repo.git_output(&["rev-parse", "refs/heads/feature"]);
+    assert_ne!(head, repo.head_sha());
+    let (remove_arg, hook_label, internal_label) = if detached {
+        repo.detach_head_in_worktree("feature");
+        (worktree.to_str().unwrap(), "HEAD", "detached")
+    } else {
+        ("feature", "feature", "feature")
+    };
+    let output = repo
+        .wt_command()
+        .args(["remove", remove_arg, "--yes", "--force-delete"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let step = hook_log_rel_path(hook_label, "user", "post-remove", "cmd-0");
+    let step_log = crate::common::resolve_git_common_dir(repo.root_path())
+        .join("wt/logs")
+        .join(&step);
+    crate::common::wait_for_file_content(&step_log);
+    assert_eq!(std::fs::read_to_string(&step_log).unwrap().trim(), head);
+
+    let logs = read_json_logs(&repo);
+    let entries = logs["hook_output"].as_array().unwrap();
+    for path in [
+        step,
+        hook_log_rel_path(hook_label, "user", "post-remove", "runner"),
+        internal_log_rel_path(internal_label, "remove"),
+    ] {
+        let file = rel_display(&path);
+        let entry = entries
+            .iter()
+            .find(|entry| entry["file"] == file)
+            .unwrap_or_else(|| panic!("missing {file}: {entries:?}"));
+        assert_eq!(entry["head"], head, "{entry}");
+        assert_eq!(entry["branch"], serde_json::Value::Null, "{entry}");
+    }
+}
+
+fn read_json_logs(repo: &TestRepo) -> serde_json::Value {
+    let output = wt_state_cmd(repo, "logs", "get", &["--format=json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// A runner log that cannot be opened fails the pipeline's spawn, and the
+/// hook never runs. That failure is reported on stderr rather than swallowed:
+/// a hook the user configured silently not running is the worst outcome.
+/// A directory where the log file belongs makes the open fail.
+#[rstest]
+fn test_background_hook_spawn_failure_is_reported(repo: TestRepo) {
+    repo.write_test_config(r#"post-start = "echo never-runs""#);
+    let runner_log_dir = crate::common::resolve_git_common_dir(repo.root_path())
+        .join("wt/logs")
+        .join(worktrunk::path::sanitize_for_filename("main"))
+        .join("user")
+        .join("post-start");
+    std::fs::create_dir_all(&runner_log_dir).unwrap();
+    // The leaf, where the open lands. `prepare_log_file` checks only ancestors.
+    std::fs::create_dir(runner_log_dir.join("runner.log")).unwrap();
+
+    let mut cmd = repo.wt_command();
+    cmd.args(["hook", "post-start", "--yes"]);
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stderr.contains("Failed to spawn pipeline"),
+        "the spawn failure must reach stderr; stderr:\n{stderr}"
+    );
+    // The runner log could not open, so there is no sidecar and no step log.
+    assert!(
+        !runner_log_dir.join("cmd-0.log").exists(),
+        "the hook step must not have run"
+    );
+    assert!(
+        !runner_log_dir.join("runner.log.head").exists(),
+        "no OID is recorded when the log cannot be opened"
+    );
 }
 
 /// `branch` is the real branch name, not the sanitized log directory, so

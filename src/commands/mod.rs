@@ -36,8 +36,9 @@ pub(crate) use alias::{
     try_alias,
 };
 pub(crate) use config::{
-    add_approvals, clear_approvals, handle_alias_dry_run, handle_alias_show, handle_cache_clear,
-    handle_cache_get, handle_claude_approve_enter_worktree, handle_claude_hook,
+    add_approvals, clear_approvals, handle_alias_dry_run, handle_alias_show,
+    handle_antigravity_hook, handle_antigravity_install, handle_antigravity_uninstall,
+    handle_cache_clear, handle_cache_get, handle_claude_approve_enter_worktree, handle_claude_hook,
     handle_claude_install, handle_claude_install_statusline, handle_claude_uninstall,
     handle_codex_hook, handle_codex_install, handle_codex_uninstall, handle_config_create,
     handle_config_show, handle_config_update, handle_hints_clear, handle_hints_get,
@@ -63,9 +64,9 @@ pub(crate) use remove::handle_remove_command;
 pub(crate) use repository_ext::RemoveTarget;
 pub(crate) use run_pipeline::run_pipeline;
 pub(crate) use step::{
-    PreApprovedGuidance, PromoteResult, RebaseResult, SquashResult, handle_promote, handle_rebase,
-    handle_squash, step_commit, step_copy_ignored, step_diff, step_doctor, step_dry_run_squash,
-    step_prune, step_relocate, step_restore, step_show_squash_prompt, step_tether,
+    PromoteResult, RebaseResult, SquashResult, handle_promote, handle_rebase, handle_squash,
+    step_commit, step_copy_ignored, step_diff, step_doctor, step_dry_run_squash, step_prune,
+    step_relocate, step_restore, step_show_squash_prompt, step_tether,
 };
 pub(crate) use worktree::{
     handle_switch_command, is_worktree_at_expected_path, worktree_display_name,

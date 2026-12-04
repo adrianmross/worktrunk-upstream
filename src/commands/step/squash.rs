@@ -13,28 +13,14 @@ use super::super::command_approval::{
     approve_commit_template_append, approve_or_skip, resolve_template_for_preview,
 };
 use super::super::command_executor::FailureStrategy;
-use super::super::commit::{CommitGenerator, CommitOutcome, HookGate, StageMode};
+use super::super::commit::{
+    CommitGenerator, CommitOutcome, HookGate, PreApprovedGuidance, StageMode,
+};
 use super::super::context::CommandEnv;
 use super::super::hooks::{HookAnnouncer, execute_hook};
 use super::super::repository_ext::auto_stage;
 use super::super::template_vars::TemplateVars;
 use super::shared::print_dry_run;
-
-/// Caller's stance on project commit-message guidance approval.
-///
-/// `wt step squash` runs its own gate (the user invokes squash directly, so
-/// there's no upstream decision to attach to). `wt merge` resolves the append
-/// through its own `approve_commit_template_append` gate up front and passes
-/// the result here so `handle_squash` doesn't gate it a second time.
-#[derive(Debug, Clone)]
-pub enum PreApprovedGuidance {
-    /// No pre-approval — `handle_squash` runs its own gate via
-    /// `approve_commit_template_append` (only if the LLM is configured).
-    RunOwnGate,
-    /// Caller already resolved the guidance through an upstream batch.
-    /// `None` means "guidance not configured or user declined".
-    Resolved(Option<String>),
-}
 
 /// Result of a squash operation
 #[derive(Debug, Clone, serde::Serialize)]
@@ -309,12 +295,7 @@ pub fn handle_squash_in(
 
     generator.emit_hint_if_needed();
 
-    // Get current branch and repo name for template variables
-    let repo_root = wt.root()?;
-    let repo_name = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo");
+    let repo_name = crate::llm::prompt_repo_name(repo)?;
 
     let commit_message = crate::llm::SquashInputs {
         worktree: &wt,
@@ -523,11 +504,7 @@ fn preview_squash(
     let range = format!("{}..HEAD", merge_base);
     let commit_details = repo.commit_message_details(&range)?;
 
-    let repo_root = wt.root()?;
-    let repo_name = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo");
+    let repo_name = crate::llm::prompt_repo_name(repo)?;
 
     let ctx = env.context(yes);
     let project_append = resolve_template_for_preview(&ctx, &commit_config, dry_run)?;

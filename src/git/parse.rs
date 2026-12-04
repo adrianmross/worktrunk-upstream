@@ -137,6 +137,23 @@ impl DefaultBranchName {
     }
 }
 
+/// Status records, excluding rename/copy source-path fields. Paths remain raw bytes.
+pub fn porcelain_entries_z(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut fields = output.split(|b| *b == 0);
+    std::iter::from_fn(move || {
+        loop {
+            let entry = fields.next()?;
+            if entry.len() < 4 {
+                continue;
+            }
+            if entry[..2].contains(&b'R') || entry[..2].contains(&b'C') {
+                fields.next();
+            }
+            return Some(entry);
+        }
+    })
+}
+
 /// Parse `git status --porcelain -z` output into a list of affected filenames.
 ///
 /// The -z format uses NUL separators and handles renames specially:
@@ -172,35 +189,12 @@ pub fn parse_porcelain_z(output: &[u8]) -> Vec<Vec<u8>> {
     files
 }
 
-/// Parse untracked files from `git status --porcelain -z` output.
-///
-/// Format: "XY path\0" where XY is the status code and path follows a space.
-/// Untracked files have status "??".
+/// Untracked paths (`??` records) from `git status --porcelain -z` output.
 pub fn parse_untracked_files(status_output: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut entries = status_output.split('\0').filter(|s| !s.is_empty());
-
-    while let Some(entry) = entries.next() {
-        // Format: "XY PATH" where XY is 2 status chars, space, then path
-        if entry.len() < 3 {
-            continue;
-        }
-
-        let status = &entry[0..2];
-        let path = &entry[3..];
-
-        // Only collect untracked files
-        if status == "??" {
-            files.push(path.to_string());
-        }
-
-        // Skip old path for renames/copies (we don't care about them here)
-        if status.contains(['R', 'C']) {
-            entries.next();
-        }
-    }
-
-    files
+    porcelain_entries_z(status_output.as_bytes())
+        .filter(|entry| entry.starts_with(b"??"))
+        .map(|entry| String::from_utf8_lossy(&entry[3..]).into_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -370,6 +364,20 @@ mod tests {
     // ============================================================================
     // parse_porcelain_z Tests
     // ============================================================================
+
+    #[test]
+    fn status_records_skip_both_rename_columns_and_preserve_paths() {
+        let output = b"R  new\nname\0?? source\0 R destination\0 M source\0?? non-utf8-\xff\0";
+        let entries: Vec<_> = porcelain_entries_z(output).collect();
+        assert_eq!(
+            entries,
+            vec![
+                &b"R  new\nname"[..],
+                &b" R destination"[..],
+                &b"?? non-utf8-\xff"[..]
+            ]
+        );
+    }
 
     #[test]
     fn test_parse_porcelain_z_empty() {

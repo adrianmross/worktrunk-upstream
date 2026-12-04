@@ -148,8 +148,15 @@ pub(super) fn fetch_pr_info(
         if serde_json::from_slice::<GhApiErrorResponse>(&output.stdout)
             .is_ok_and(|error| error.status == "404")
         {
-            let hint =
-                cformat!("To query a different repository, run <underline>gh repo set-default</>");
+            let enterprise_url_host =
+                url_host.filter(|host| !host.eq_ignore_ascii_case("github.com"));
+            let hint = if let (None, Some(host)) = (&hostname, enterprise_url_host) {
+                cformat!(
+                    "To query a different repository, run <underline>gh repo set-default</>; if the {host} API uses a different host, set <underline>forge.hostname</> to that host; to sign in to {host}, run <underline>gh auth login --hostname {host}</>"
+                )
+            } else {
+                cformat!("To query a different repository, run <underline>gh repo set-default</>")
+            };
             return Err(cli_api_error(
                 ForgeKind::GitHub.ref_type(),
                 format!("PR #{pr_number} not found on {owner}/{repo_name} ({source})"),
@@ -235,7 +242,7 @@ fn use_ssh_protocol(host: &str) -> bool {
 /// `github.com` is the no-flag default once more than one host is logged in,
 /// so naming it would only repeat that path. No login reads as `None` and the
 /// caller tries the next candidate.
-fn authed_enterprise_host(host: Option<&str>) -> Option<String> {
+pub fn authed_enterprise_host(host: Option<&str>) -> Option<String> {
     let host = host?;
     if host.eq_ignore_ascii_case("github.com") || !is_authed_for(host) {
         None

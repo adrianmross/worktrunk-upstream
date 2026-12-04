@@ -31,8 +31,10 @@ info:
     WORKTRUNK_TEST_FISH_INSTALLED: "0"
     WORKTRUNK_TEST_GEMINI_INSTALLED: "0"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
+    WORKTRUNK_TEST_OMP_INSTALLED: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_PARENT_SHELL: ""
+    WORKTRUNK_TEST_PI_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
     WORKTRUNK_TEST_POWERSHELL_INSTALLED: "0"
     WORKTRUNK_TEST_PROBE_TIMEOUT_MS: "60000"
@@ -73,7 +75,7 @@ Usage: [1m[36mwt config[0m [36m[OPTIONS][0m [36m<COMMAND>[0m
           Override config with inline TOML, e.g. --config-set list.full=true (repeatable)
 
   [1m[36m-v[0m, [1m[36m--verbose[0m[36m...[0m
-          Verbose output (-v: info logs + hook/alias template variables on stderr; -vv: also debug logs and raw subprocess output written to .git/wt/logs/). Set WORKTRUNK_VERBOSE=0|1|2 to apply the same level everywhere — including shell completion, which no flag can reach
+          Verbose output (-v: template variables; -vv: debug logs)
 
   [1m[36m-y[0m, [1m[36m--yes[0m
           Skip approval prompts
@@ -221,15 +223,10 @@ Create [2m~/.codex/worktrunk-commit-instructions.txt[0m containing just [2m.
 [107m [0m [2m[36m[commit.generation][0m
 [107m [0m [2mcommand = [0m[2m[32m"opencode run -m anthropic/claude-haiku-5-5 --variant fast"[0m
 
-[32mllm[0m
+[32mPi[0m
 
 [107m [0m [2m[36m[commit.generation][0m
-[107m [0m [2mcommand = [0m[2m[32m"llm -m claude-haiku-4.5"[0m
-
-[32maichat[0m
-
-[107m [0m [2m[36m[commit.generation][0m
-[107m [0m [2mcommand = [0m[2m[32m"aichat -m claude:claude-haiku-4.5 --code"[0m
+[107m [0m [2mcommand = [0m[2m[32m"pi -p --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-context-files --model anthropic/claude-haiku-5-5 --thinking off"[0m
 
 See LLM commits docs for setup and Custom prompt templates for template customization.
 
@@ -312,7 +309,7 @@ All standard filters work ([2msanitize[0m, [2mhash_port[0m, [2mcodename[0m
 where the template renders empty (e.g. a branch without the key) shows an
 empty cell; a column that is empty for every row is dropped from the table.
 [2mwt list --format json[0m includes the rendered values under
-[2mitems[].display.columns[0m in schema 2, or under [2mcolumns[0m in schema 1.
+[2mitems[].display.columns[0m.
 
 A [2mJira[0m column reading a key kept in git config, and a [2mSummary[0m column
 showing just the first line of the git-native branch description:
@@ -339,7 +336,7 @@ Most flags are on by default. Set to false to change default behavior.
 [107m [0m [2mcommit = [0m[2m[33mtrue[0m[2m      [0m[2m# Commit uncommitted changes first (--no-commit to skip)[0m
 [107m [0m [2mrebase = [0m[2m[33mtrue[0m[2m      [0m[2m# Rebase onto target before merge (--no-rebase to skip)[0m
 [107m [0m [2mremove = [0m[2m[33mtrue[0m[2m      [0m[2m# Remove worktree after merge (--no-remove to keep)[0m
-[107m [0m [2mverify = [0m[2m[33mtrue[0m[2m      [0m[2m# Run project hooks (--no-hooks to skip)[0m
+[107m [0m [2mverify = [0m[2m[33mtrue[0m[2m      [0m[2m# Run hooks (--no-hooks to skip)[0m
 [107m [0m [2mff = [0m[2m[33mtrue[0m[2m          [0m[2m# Fast-forward merge (--no-ff to create a merge commit instead)[0m
 
 [32mRemove[0m
@@ -686,5 +683,9 @@ A [2m--config-set[0m that names a project entry is both the highest layer and 
 [107m [0m [2m[0m[2m[34mwt[0m[2m [0m[2m[36m--config-set[0m[2m [0m[2m[32m'projects."github.com/owner/repo".worktree-path = "/tmp/scratch"'[0m[2m switch [0m[2m[36m--create[0m[2m feature[0m
 
 Hooks, aliases and [2mstep.copy-ignored.exclude[0m accumulate rather than replace, so an env-set hook and a project's hook both run.
+
+[1m[32mEditor schemas[0m
+
+For validation and completion in editors that support TOML schemas (such as Taplo or Tombi), start the file with [2m#:schema https://worktrunk.dev/schema/user-config.json[0m (user config) or [2m#:schema https://worktrunk.dev/schema/project-config.json[0m (project config).
 
 ----- stderr -----

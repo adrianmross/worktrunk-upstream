@@ -1436,7 +1436,7 @@ fn test_alias_group_sigint_does_not_escalate(
 #[cfg(unix)]
 fn test_alias_last_step_keeps_status_after_caught_ctrl_c(repo: TestRepo) {
     repo.write_test_config(
-        "[aliases]\nsignal-test = \"trap 'echo handled > int; while [ ! -e release ]; do sleep 0.01; done; exit 0' INT; echo $$ > pid; while :; do sleep 0.1; done\"\n",
+        "[aliases]\nsignal-test = \"trap 'echo handled > int; while [ ! -e release ]; do sleep 0.01; done; exit 0' INT; echo $$ > pid; while :; do sleep 0.1 & wait $!; done\"\n",
     );
     let stderr_path = repo.root_path().join("stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
@@ -1812,15 +1812,13 @@ deploy = "echo hi"
     ));
 }
 
-/// `wt <alias> --help` prints guidance rather than forwarding `--help` into
-/// `{{ args }}`. Aliases have no clap-style help page; the canonical
-/// inspection path is `wt config alias show / dry-run`.
+/// Inspection works without running the fixed alias, even when it binds other options.
 #[rstest]
 fn test_alias_help_flag_prints_hint(mut repo: TestRepo) {
     repo.write_project_config(
         r#"
 [aliases]
-deploy = "echo hi {{ args }}"
+deploy = "echo {{ env | default('unset') }} > unexpected"
 "#,
     );
     repo.commit("Add alias config");
@@ -1835,10 +1833,65 @@ deploy = "echo hi {{ args }}"
         &["--help"],
         Some(&feature_path),
     ));
+    for prefix in [&["deploy"][..], &["step", "deploy"]] {
+        for flag in ["--help", "-h"] {
+            let output = repo
+                .wt_command()
+                .current_dir(&feature_path)
+                .arg("--yes")
+                .args(prefix)
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("wt config alias show deploy")
+            );
+            assert!(!feature_path.join("unexpected").exists());
+        }
+    }
 }
 
-/// `wt <alias> -- --help` bypasses the intercept and forwards `--help` into
-/// the alias body — the documented escape.
+#[rstest]
+fn test_alias_forwards_help_through_argument_parser(repo: TestRepo) {
+    repo.write_test_config(
+        r#"
+[aliases]
+probe = "printf '<%s>\\n' {% for arg in args %} {{ arg }}{% endfor %}"
+environment = "printf '<%s>\\n' {{ env }} {{ args }}"
+binding = "printf '<%s>\\n' {{ help }}"
+"#,
+    );
+    for prefix in [&[][..], &["step"]] {
+        for (args, expected) in [
+            (
+                vec!["probe", "first", "--help", "last"],
+                "<first>\n<--help>\n<last>",
+            ),
+            (vec!["probe", "-h"], "<-h>"),
+            (vec!["probe", "--", "--help"], "<--help>"),
+            (
+                vec!["environment", "--env", "--help", "last"],
+                "<--help>\n<last>",
+            ),
+            (vec!["binding", "--help=value"], "<value>"),
+        ] {
+            let output = repo.wt_command().args(prefix).args(&args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim_end(),
+                expected
+            );
+        }
+    }
+}
+
+/// A forwarding project alias invoked with `-- --help` reaches the approval gate.
 #[rstest]
 fn test_alias_help_flag_after_double_dash_forwards(mut repo: TestRepo) {
     repo.write_project_config(
@@ -2559,7 +2612,7 @@ greet = "echo hello {{ args }}"
 /// `GIT_DIR`/`GIT_WORK_TREE` pass through — unlike hooks and `wt step
 /// for-each`, which `wt` relocates into worktrees it selects and therefore
 /// scrubs (the keep side of the classification in
-/// `scrub_git_discovery_env_vars`; issue #3373).
+/// `Cmd::scrub_git_discovery_env`; issue #3373).
 #[rstest]
 #[cfg(unix)]
 fn test_alias_keeps_inherited_git_discovery_vars(repo: TestRepo) {
@@ -2592,6 +2645,48 @@ record-git-env = "printf '[%s][%s]' \"$GIT_DIR\" \"$GIT_WORK_TREE\" > env_seen.t
         seen, expected,
         "alias should see wt's inherited git-discovery vars unchanged"
     );
+}
+
+/// Inherited *relative* discovery vars reach every alias step absolute,
+/// resolved against the directory `wt` was invoked from (issue #1914). Alias
+/// steps run at the worktree root, so from a subdirectory a relative
+/// `GIT_DIR` passed through as-is would name another directory. Serial steps
+/// and concurrent groups spawn through different paths, so the alias has one
+/// of each.
+#[rstest]
+fn test_alias_steps_get_absolute_inherited_git_dir(repo: TestRepo) {
+    repo.write_test_config(
+        r#"
+[aliases]
+where = [
+    "git rev-parse HEAD > serial.txt",
+    { first = "git rev-parse HEAD > first.txt", second = "git rev-parse HEAD > second.txt" },
+]
+"#,
+    );
+    let subdir = repo.root_path().join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["step", "where"])
+        .current_dir(&subdir)
+        .env("GIT_DIR", std::path::Path::new("..").join(".git"))
+        .env("GIT_WORK_TREE", "..")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "alias failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let head = repo.head_sha();
+    for step in ["serial", "first", "second"] {
+        let seen = std::fs::read_to_string(repo.root_path().join(format!("{step}.txt"))).unwrap();
+        assert_eq!(seen.trim(), head, "{step} step resolved another repository");
+    }
 }
 
 /// A detached worktree leaves `{{ branch }}` undefined, so `{% if branch %}`

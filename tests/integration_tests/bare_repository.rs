@@ -329,6 +329,33 @@ fn test_bare_repo_identifies_primary_correctly() {
     });
 }
 
+/// A bare repo's primary worktree is the one holding the default branch, so
+/// with every worktree detached (as jj leaves a colocated repo) none is
+/// primary. No row is marked `^`, and `feature` reports its commit ahead of
+/// `main`. Git lists `feature` before `main`, so falling back to the first
+/// listed worktree would mark `feature` primary.
+#[test]
+fn test_bare_repo_no_primary_when_every_worktree_detached() {
+    let test = BareRepoTest::new();
+
+    let main_worktree = test.create_worktree("main", "main");
+    test.commit_in(&main_worktree, "Main commit");
+    let feature_worktree = test.create_worktree("feature", "feature");
+    test.commit_in(&feature_worktree, "Work on feature");
+    for worktree in [&main_worktree, &feature_worktree] {
+        test.run_git_in(worktree, &["checkout", "--detach"]);
+    }
+
+    let settings = setup_temp_snapshot_settings(test.temp_path());
+    settings.bind(|| {
+        let mut cmd = wt_command();
+        test.configure_wt_cmd(&mut cmd);
+        cmd.arg("list").current_dir(test.bare_repo_path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
 #[test]
 fn test_bare_repo_path_used_for_worktree_paths() {
     let test = BareRepoTest::new();
@@ -1219,6 +1246,85 @@ fn test_bare_repo_no_project_config_when_primary_off_branch_and_none_present() {
         json["project"]["config"].is_null(),
         "no project config should be resolved when none exists, got: {}",
         json["project"]["config"]
+    );
+}
+
+#[test]
+fn test_bare_repo_object_store_config_deprecation_not_pointed_at_config_update() {
+    // In the #3461 state the project config is read from the object store, so
+    // there is no file for `wt config update` to rewrite. A deprecated key in
+    // that config must not produce the warning and its "run `wt config
+    // update`" hint from the bare root, which otherwise counts as the main
+    // worktree: following the hint would change nothing.
+    let test = BareRepoTest::new();
+
+    let main_worktree = test.create_worktree("main", "main");
+    test.commit_in(&main_worktree, "Initial commit");
+
+    // `main_worktree` is a deprecated template variable (renamed to `repo`).
+    let config_dir = main_worktree.join(".config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("wt.toml"),
+        "pre-start = \"echo {{ main_worktree }}\"\n",
+    )
+    .unwrap();
+    let output = test
+        .git_command(&main_worktree)
+        .args(["add", ".config/wt.toml"])
+        .run()
+        .unwrap();
+    assert!(output.status.success());
+    test.commit_in(&main_worktree, "Add project config");
+
+    // Park the primary off the default branch, so `main` is checked out nowhere.
+    let output = test
+        .git_command(&main_worktree)
+        .args(["checkout", "-b", "feature-x"])
+        .run()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "checkout -b feature-x failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut cmd = test.wt_command();
+    cmd.arg("list").current_dir(test.bare_repo_path());
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("wt config update") && !stderr.contains("deprecated"),
+        "deprecation in the object-store config must not point at `wt config update`, got: {stderr}"
+    );
+
+    // `wt config show` still lists the deprecation, but points at the commit
+    // that fixes it rather than at `wt config update`.
+    let mut show = test.wt_command();
+    show.args(["config", "show"])
+        .current_dir(test.bare_repo_path());
+    let show_out = show.output().unwrap();
+    let show_stdout = String::from_utf8_lossy(&show_out.stdout);
+    assert!(show_out.status.success(), "stdout: {show_stdout}");
+    assert!(
+        show_stdout.contains("deprecated")
+            && show_stdout.contains("commit them to")
+            && !show_stdout.contains("wt config update"),
+        "expected `wt config show` to point at a commit on main, got: {show_stdout}"
+    );
+
+    // And indeed `wt config update` has nothing to rewrite from here.
+    let mut update = test.wt_command();
+    update
+        .args(["config", "update", "--yes"])
+        .current_dir(test.bare_repo_path());
+    let update_out = update.output().unwrap();
+    let update_stderr = String::from_utf8_lossy(&update_out.stderr);
+    assert!(update_out.status.success(), "stderr: {update_stderr}");
+    assert!(
+        update_stderr.contains("No deprecated settings found"),
+        "expected `wt config update` to find nothing to update, got: {update_stderr}"
     );
 }
 
@@ -2417,4 +2523,62 @@ mod bare_repo_prompt_pty {
             assert_snapshot!("bare_repo_prompt_preview", &output);
         });
     }
+}
+
+#[derive(Clone, Copy)]
+enum BareCreateSetup {
+    NoWorktrees,
+    FeatureWorktree,
+    NoDefaultBranch,
+    /// `main` has a worktree, but an empty `WORKTRUNK_PROJECT_CONFIG_PATH`
+    /// disables project config before any worktree is consulted.
+    EmptyOverride,
+}
+
+/// `wt config create --project` at a bare repo's root has nowhere to write
+/// when no worktree holds the default branch, whether or not other worktrees
+/// exist. The error names that state and both ways out. An empty
+/// `WORKTRUNK_PROJECT_CONFIG_PATH` is reported as such, not as a missing
+/// worktree.
+#[rstest]
+#[case::no_worktrees("no_worktrees", BareCreateSetup::NoWorktrees)]
+#[case::only_a_feature_worktree("only_feature_worktree", BareCreateSetup::FeatureWorktree)]
+#[case::no_default_branch("no_default_branch", BareCreateSetup::NoDefaultBranch)]
+#[case::empty_override("empty_override", BareCreateSetup::EmptyOverride)]
+fn test_bare_repo_config_create_project_without_default_branch_worktree(
+    #[case] name: &str,
+    #[case] setup: BareCreateSetup,
+) {
+    let test = bare_repo_without_worktrees();
+    let bare = test.bare_repo_path();
+    match setup {
+        BareCreateSetup::NoWorktrees => {}
+        BareCreateSetup::FeatureWorktree => {
+            test.run_git_in(bare, &["worktree", "add", "feature", "feature"]);
+        }
+        // Detached HEAD and no conventionally named branch: nothing names a
+        // default branch.
+        BareCreateSetup::NoDefaultBranch => {
+            test.run_git_in(bare, &["update-ref", "--no-deref", "HEAD", "feature"]);
+            test.run_git_in(bare, &["branch", "-m", "main", "other"]);
+        }
+        BareCreateSetup::EmptyOverride => {
+            test.run_git_in(bare, &["worktree", "add", "main", "main"]);
+        }
+    }
+
+    let settings = setup_temp_snapshot_settings(test.temp_path());
+    settings.bind(|| {
+        let mut cmd = wt_command();
+        test.configure_wt_cmd(&mut cmd);
+        if matches!(setup, BareCreateSetup::EmptyOverride) {
+            cmd.env("WORKTRUNK_PROJECT_CONFIG_PATH", "");
+        }
+        cmd.args(["config", "create", "--project"])
+            .current_dir(test.bare_repo_path());
+
+        assert_cmd_snapshot!(format!("bare_repo_config_create_project_{name}"), cmd);
+    });
+    assert!(!test.bare_repo_path().join(".config").exists());
+    assert!(!test.bare_repo_path().join("main/.config").exists());
 }

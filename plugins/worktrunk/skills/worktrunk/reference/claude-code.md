@@ -2,7 +2,7 @@
 
 Worktrunk ships a plugin for each supported agent CLI. What a plugin provides depends on the hooks that CLI exposes:
 
-| Capability | Claude Code | Codex | OpenCode | Pi | oh-my-pi | Gemini CLI |
+| Capability | Claude Code | Codex | OpenCode | Pi | oh-my-pi | Antigravity |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
 | Configuration skill | ✓ | ✓ |  |  |  | ✓ |
 | Activity tracking (🤖/💬 in `wt list`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -10,7 +10,7 @@ Worktrunk ships a plugin for each supported agent CLI. What a plugin provides de
 | `/wt-switch-create` skill | ✓ |  |  |  |  |  |
 | `/wt-diff` pane | ✓ |  |  |  |  |  |
 
-The configuration skill is documentation the agent reads to help set up LLM commits, hooks, and troubleshooting. Activity tracking shows which worktrees have running sessions. Worktree isolation needs worktree-lifecycle hooks, which only Claude Code and OpenCode 2 expose, so Codex, Pi, oh-my-pi, and Gemini users invoke `wt switch --create` and `wt remove` directly.
+The configuration skill is documentation the agent reads to help set up LLM commits, hooks, and troubleshooting. Activity tracking shows which worktrees have running sessions. Worktree isolation needs worktree-lifecycle hooks, which only Claude Code and OpenCode 2 expose, so Codex, Pi, oh-my-pi, and Antigravity users invoke `wt switch --create` and `wt remove` directly.
 
 ## Installation
 
@@ -20,11 +20,10 @@ The configuration skill is documentation the agent reads to help set up LLM comm
 wt config plugins claude install
 ```
 
-Manual equivalent:
+Manual equivalent (Claude Code 2.1.292 or later):
 
 ```bash
-claude plugin marketplace add max-sixty/worktrunk
-claude plugin install worktrunk@worktrunk
+claude plugin install worktrunk --marketplace max-sixty/worktrunk
 ```
 
 `wt config plugins claude uninstall` removes the plugin and its marketplace entry.
@@ -71,13 +70,19 @@ wt config plugins omp install
 
 oh-my-pi (`omp`) is a Pi-derived agent with its own config root and hook API, so it takes a separate command. This writes the activity hook to `~/.omp/agent/hooks/pre/worktrunk.ts`. Named `$OMP_PROFILE` or `$PI_PROFILE` profiles use `~/.omp/profiles/<profile>/agent`, `$PI_CONFIG_DIR` changes the `.omp` config root, and `$PI_CODING_AGENT_DIR` overrides the agent directory for the default profile. `wt config plugins omp uninstall` removes the hook.
 
-### Gemini CLI
+### Antigravity
 
 ```bash
-gemini extensions install https://github.com/max-sixty/worktrunk
+wt config plugins antigravity install
 ```
 
-Gemini loads the extension natively from the repository, so there is no `wt` wrapper. `gemini extensions uninstall worktrunk` removes it.
+Manual equivalent:
+
+```bash
+agy plugin install https://github.com/max-sixty/worktrunk
+```
+
+Installing once makes the plugin available across Antigravity App, Antigravity CLI, and Antigravity IDE. `wt config plugins antigravity uninstall` (or `agy plugin uninstall worktrunk`) removes it.
 
 ## Configuration skill
 
@@ -102,13 +107,13 @@ $ wt list
 + review-ui      ? ↑ 💬    +1        ↑1        +1                a585d6e    1d  Add dashboard comp…
 + wip-docs       ? –       +1                                    33323bc    1d  Initial commit
 
-○ Showing 4 worktrees, 2 with changes, 2 ahead, hidden: Path
+○ Showing 4 worktrees, 2 with changes, 2 ahead, hidden: Path  (^ primary worktree)
 ```
 
 - 🤖 — agent is working
 - 💬 — agent is waiting or idle
 
-Every plugin clears the marker when a session ends. A stale marker can remain if the agent process is killed before its session-end hook runs. In every case, `wt config state marker clear` removes a marker manually.
+Claude Code, Codex, OpenCode, Pi, and oh-my-pi clear the marker when a session ends. Antigravity has no session-end hook, so its marker stays at 💬 after a session closes until another session runs in that worktree. A stale marker can also remain if an agent process is killed before its session-end hook runs. In every case, `wt config state marker clear` removes a marker manually.
 
 ### Manual status markers
 
@@ -132,7 +137,9 @@ For other agent CLIs, configure these commands to run on session events:
 
 ## Worktree isolation (Claude Code and OpenCode)
 
-Claude Code agents can run in isolated worktrees (`isolation: "worktree"`). By default, Claude Code creates these with `git worktree add`. The plugin's `WorktreeCreate` and `WorktreeRemove` hooks route this through `wt switch --create` and `wt remove` instead, so worktrees created by agents get worktrunk's naming conventions, hooks, and lifecycle management. If the branch already exists, the hook runs `wt switch` without `--create`, which returns the branch's worktree, creating one if it has none.
+Claude Code agents can run in isolated worktrees (`isolation: "worktree"`). By default, Claude Code creates these with `git worktree add`. The plugin's `WorktreeCreate` and `WorktreeRemove` hooks route this through `wt switch --create` and `wt remove` instead, so worktrees created by agents get worktrunk's naming conventions, hooks, and lifecycle management. If the branch already exists, the hook runs `wt switch` without `--create`, which returns the branch's worktree, creating one if it has none. New branches start from the default branch: Claude Code's hook input names the worktree but no base, so its `worktree.baseRef` setting has no effect.
+
+The Claude desktop app creates worktree sessions itself and doesn't run plugin `WorktreeCreate` or `WorktreeRemove` hooks, so those worktrees bypass `wt` ([anthropics/claude-code#29716](https://github.com/anthropics/claude-code/issues/29716)).
 
 Under OpenCode 2, the plugin registers a `worktrunk` worktree strategy, so worktrees OpenCode creates and removes go through the same commands. Each gets a branch named after the worktree name OpenCode chooses, at the path from `worktree-path`; OpenCode's `worktree.directory` setting is ignored. New branches start from the default branch (or the starting ref OpenCode passes), not the current checkout's HEAD. A dirty worktree fails removal with worktrunk's message rather than an offer to force.
 

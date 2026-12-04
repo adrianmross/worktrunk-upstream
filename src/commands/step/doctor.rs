@@ -541,7 +541,7 @@ fn wt_binaries_finding() -> Option<Finding> {
     let versions: Vec<(PathBuf, String)> = binaries
         .into_iter()
         .map(|(_, path)| {
-            let version = Cmd::new(path.to_string_lossy())
+            let version = Cmd::new(&path)
                 .arg("--version")
                 .timeout(Duration::from_secs(2))
                 .run()

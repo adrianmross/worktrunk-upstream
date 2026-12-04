@@ -1082,6 +1082,40 @@ mod unix_tests {
         );
     }
 
+    /// A user's `alias open = ^open` (macOS users add it to reach the system
+    /// `open`) must not intercept the nushell wrapper's temp-file reads.
+    ///
+    /// Same parse-time scoping as the `rm` alias above. Before the fix the
+    /// wrapper ran the aliased command on the cd file instead of reading it,
+    /// so `switch` reported success and the shell stayed where it was.
+    #[rstest]
+    fn test_nu_wrapper_reads_survive_open_alias(repo: TestRepo) {
+        let mut script = String::new();
+        // Must precede the wrapper's `def`: alias resolution is parse-time.
+        script.push_str("alias open = ^echo ALIASED\n");
+        append_wrapper_setup(&mut script, "nu", &repo);
+        script.push_str("wt switch --create open-alias-target\n");
+        script.push_str("print $\"PWD_AFTER:($env.PWD | path basename)\"\n");
+        script.push_str("let out = (wt config show)\n");
+        script.push_str("print $\"WRAPPER_STDOUT_ALIASED:($out | str contains ALIASED)\"\n");
+
+        let config_path = repo.test_config_path().to_string_lossy().to_string();
+        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
+        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let (combined, exit_code) =
+            exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
+
+        assert_eq!(exit_code, 0, "Output:\n{combined}");
+        assert!(
+            combined.contains("PWD_AFTER:repo.open-alias-target"),
+            "wrapper did not cd into the new worktree.\nOutput:\n{combined}"
+        );
+        assert!(
+            combined.contains("WRAPPER_STDOUT_ALIASED:false"),
+            "wrapper stdout came from the alias, not the captured file.\nOutput:\n{combined}"
+        );
+    }
+
     #[rstest]
     fn test_nu_wrapper_ignores_execute_flags_after_argument_boundary(repo: TestRepo) {
         let mut script = String::new();
@@ -1895,13 +1929,67 @@ approved-commands = ["echo 'fish background task'"]
     }
 
     // ========================================================================
-    // --source Flag Error Passthrough Tests
+    // --source Flag Tests
     // ========================================================================
-    //
-    // These tests verify that actual error messages pass through correctly
-    // when using the --source flag (instead of being hidden with generic
-    // wrapper error messages like "Error: cargo build failed").
 
+    /// Only a leading `--source` routes the call through `cargo run`. A later
+    /// `--source` belongs to wt or to a command wt runs, as in
+    /// `wt step tether -- preview --source page.html`, and reaches it unchanged.
+    #[rstest]
+    #[case("bash", &["--norc", "--noprofile"])]
+    #[case("zsh", &["-f"])]
+    #[case("fish", &["--no-config"])]
+    fn test_source_flag_only_as_first_argument(
+        #[case] shell: &str,
+        #[case] isolation: &[&str],
+        repo: TestRepo,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Each stub prints its name and the arguments it received.
+        let stub_dir = repo.root_path().join("stub-bin");
+        fs::create_dir_all(&stub_dir).unwrap();
+        let wt_stub = repo.root_path().join("wt-stub");
+        for (stub, name) in [(stub_dir.join("cargo"), "cargo"), (wt_stub.clone(), "wt")] {
+            fs::write(
+                &stub,
+                format!("#!/bin/sh\nprintf '{name}'\nprintf ' [%s]' \"$@\"\necho\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(
+            std::iter::once(stub_dir)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+
+        let script = format!(
+            "{}\nwt step tether -- preview --source page.html\nwt --source list --source\n",
+            generate_wrapper(&repo, shell)
+        );
+        let mut command = Command::new(shell);
+        repo.configure_wt_cmd(&mut command);
+        let output = command
+            .args(isolation)
+            .args(["-c", &script])
+            .env("WORKTRUNK_BIN", &wt_stub)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "wt [step] [tether] [--] [preview] [--source] [page.html]
+cargo [run] [--bin] [wt] [--quiet] [--] [list] [--source]
+",
+            "{shell}"
+        );
+    }
+
+    // `--source` forwards wt's own error message rather than hiding it behind a
+    // generic wrapper message like "Error: cargo build failed".
     // Note: Nushell not included - this test builds custom scripts with bash syntax
     #[rstest]
     #[case("bash")]

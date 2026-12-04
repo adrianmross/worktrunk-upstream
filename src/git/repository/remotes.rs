@@ -67,6 +67,31 @@ use crate::config::ProjectId;
 use crate::git::error::RefType;
 use crate::git::{legacy_project_identifier, url_path_segments_eq};
 
+/// The URL git fetches from, given every value of a `remote.<name>.url` key
+/// in config order: the first value, or `None` when there is none.
+///
+/// A remote set up with `git remote set-url --add` has several values; git
+/// fetches from the first and pushes to all. An empty value clears the
+/// values before it, so only those after the last empty value count.
+fn first_remote_url(values: &[String]) -> Option<&str> {
+    let start = values
+        .iter()
+        .rposition(String::is_empty)
+        .map_or(0, |i| i + 1);
+    let url = values.get(start)?.trim();
+    (!url.is_empty()).then_some(url)
+}
+
+/// The remote name and URL of a bulk-config `remote.<name>.url` entry with a
+/// URL per [`first_remote_url`], or `None` for any other key.
+///
+/// Remote names can contain dots (e.g., "my.remote"); the `.url` suffix is
+/// stripped from the right, so the last `.url` is always the suffix.
+fn remote_url_entry<'a>(key: &'a str, values: &'a [String]) -> Option<(&'a str, &'a str)> {
+    let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+    Some((name, first_remote_url(values)?))
+}
+
 impl Repository {
     /// Get the primary remote name for this repository.
     ///
@@ -89,18 +114,14 @@ impl Repository {
             }
         }
 
-        // Fall back to first remote with a configured URL. Filters out
+        // Fall back to the first remote with a non-empty URL. Filters out
         // phantom remotes from global config (e.g., `remote.origin.prunetags
-        // = true` without a URL) by requiring a `remote.<NAME>.url` entry.
+        // = true` without a URL) and remotes whose `url` is empty, so the
+        // chosen remote always has a `remote_url`.
         let guard = self.all_config()?.read().unwrap();
-        let first_remote = guard.keys().find_map(|k| {
-            let rest = k.strip_prefix("remote.")?;
-            // `.url` suffix identifies url entries. Remote names can contain
-            // dots (e.g., "my.remote"), so rsplit from the right: the last
-            // `.url` is always the suffix.
-            let name = rest.strip_suffix(".url")?;
-            Some(name.to_string())
-        });
+        let first_remote = guard
+            .iter()
+            .find_map(|(k, values)| remote_url_entry(k, values).map(|(name, _)| name.to_string()));
         first_remote.ok_or_else(|| anyhow::anyhow!("No remotes configured"))
     }
 
@@ -130,12 +151,16 @@ impl Repository {
     /// rewrites. Use [`effective_remote_url`](Self::effective_remote_url) when you
     /// need forge detection to work with `insteadOf` aliases.
     ///
+    /// A remote with several URLs reports the first, the one git fetches from.
+    ///
     /// Resolved from the bulk config map — O(1) once populated.
     pub fn remote_url(&self, remote: &str) -> Option<String> {
-        self.config_last(&format!("remote.{remote}.url"))
-            .ok()
-            .flatten()
-            .filter(|url| !url.is_empty())
+        let key = super::canonical_config_key(&format!("remote.{remote}.url"));
+        let guard = self.all_config().ok()?.read().unwrap();
+        guard
+            .get(&key)
+            .and_then(|values| first_remote_url(values))
+            .map(str::to_string)
     }
 
     /// Get the effective URL for a remote, with `url.insteadOf` rewrites applied.
@@ -258,13 +283,7 @@ impl Repository {
         guard
             .iter()
             .filter_map(|(k, values)| {
-                let rest = k.strip_prefix("remote.")?;
-                let name = rest.strip_suffix(".url")?;
-                let url = values.last()?.trim();
-                if url.is_empty() {
-                    return None;
-                }
-                Some((name.to_string(), url.to_string()))
+                remote_url_entry(k, values).map(|(name, url)| (name.to_string(), url.to_string()))
             })
             .collect()
     }
@@ -342,8 +361,8 @@ impl Repository {
     /// Repository metadata derived from the primary remote.
     ///
     /// Local-only: built from the cached primary remote URL and the configured
-    /// forge platform, with no network access. This may load/cache project and
-    /// user config to resolve that platform. The returned
+    /// forge settings, with no network access. This may load/cache project and
+    /// user config to resolve the platform and API hostname. The returned
     /// [`GitRepoInfo::remote`] names which local remote was used, so structured
     /// JSON can report it.
     pub fn repo_info(&self) -> Option<GitRepoInfo> {
@@ -353,6 +372,7 @@ impl Repository {
         let provider_override = self.configured_forge_platform();
         let mut info = parsed.repo_info(provider_override.as_deref())?;
         info.remote = Some(remote);
+        info.api_host = self.forge_hostname();
         Some(info)
     }
 

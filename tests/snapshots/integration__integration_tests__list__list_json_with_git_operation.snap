@@ -45,8 +45,10 @@ info:
     WORKTRUNK_TEST_GEMINI_INSTALLED: "0"
     WORKTRUNK_TEST_MOCK_CONFIG_DIR: "[TEST_MOCK_CONFIG]"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
+    WORKTRUNK_TEST_OMP_INSTALLED: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
     WORKTRUNK_TEST_PARENT_SHELL: ""
+    WORKTRUNK_TEST_PI_INSTALLED: "0"
     WORKTRUNK_TEST_POWERSHELL_ENV: "0"
     WORKTRUNK_TEST_POWERSHELL_INSTALLED: "0"
     WORKTRUNK_TEST_PROBE_TIMEOUT_MS: "60000"
@@ -77,6 +79,7 @@ exit_code: 0
       },
       "worktree": {
         "path": "_REPO_",
+        "modified_at": "2025-01-01T00:00:00Z",
         "main": true,
         "current": true,
         "previous": false,
@@ -118,6 +121,7 @@ exit_code: 0
       },
       "worktree": {
         "path": "_REPO_.feature-a",
+        "modified_at": "2025-01-01T08:00:00Z",
         "main": false,
         "current": false,
         "previous": false,
@@ -163,6 +167,7 @@ exit_code: 0
       },
       "worktree": {
         "path": "_REPO_.feature-b",
+        "modified_at": "2025-01-01T08:00:00Z",
         "main": false,
         "current": false,
         "previous": false,
@@ -208,6 +213,7 @@ exit_code: 0
       },
       "worktree": {
         "path": "_REPO_.feature-c",
+        "modified_at": "2025-01-01T08:00:00Z",
         "main": false,
         "current": false,
         "previous": false,
@@ -253,6 +259,7 @@ exit_code: 0
       },
       "worktree": {
         "path": "_REPO_.feature",
+        "modified_at": "2025-01-02T00:00:00Z",
         "main": false,
         "current": false,
         "previous": false,

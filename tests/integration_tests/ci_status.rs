@@ -145,6 +145,8 @@ fn test_list_full_json_ci_repo_from_pr_url(mut repo: TestRepo) {
     repo.write_test_config("[list]\njson-schema = 1\n");
     let head_sha = setup_github_repo_with_feature(&mut repo);
 
+    repo.write_project_config("[forge]\nhostname = \"checkout-api.example\"\n");
+
     let pr_json = format!(
         r#"[{{
         "headRefOid": "{}",
@@ -152,7 +154,7 @@ fn test_list_full_json_ci_repo_from_pr_url(mut repo: TestRepo) {
         "statusCheckRollup": [
             {{"status": "COMPLETED", "conclusion": "SUCCESS"}}
         ],
-        "url": "https://github.com/test-owner/test-repo/pull/1",
+        "url": "https://github.com/upstream/test-repo/pull/1",
         "headRepositoryOwner": {{"login": "test-owner"}}
     }}]"#,
         head_sha
@@ -174,18 +176,20 @@ fn test_list_full_json_ci_repo_from_pr_url(mut repo: TestRepo) {
         .iter()
         .find(|row| row["branch"].as_str() == Some("feature"))
         .expect("feature row should be present");
+    assert_eq!(row["repo"]["api_host"], "checkout-api.example");
     let ci = &row["ci"];
+    assert!(ci["repo"].get("api_host").is_none());
     assert_eq!(
         ci["repo_url"].as_str(),
-        Some("https://github.com/test-owner/test-repo")
+        Some("https://github.com/upstream/test-repo")
     );
     assert_eq!(
         ci["repo"]["url"].as_str(),
-        Some("https://github.com/test-owner/test-repo")
+        Some("https://github.com/upstream/test-repo")
     );
     assert_eq!(ci["repo"]["provider"].as_str(), Some("github"));
     assert_eq!(ci["repo"]["host"].as_str(), Some("github.com"));
-    assert_eq!(ci["repo"]["owner"].as_str(), Some("test-owner"));
+    assert_eq!(ci["repo"]["owner"].as_str(), Some("upstream"));
     assert_eq!(ci["repo"]["name"].as_str(), Some("test-repo"));
     assert!(
         ci["repo"].get("remote").is_none(),
@@ -961,6 +965,75 @@ fn test_list_full_with_branch_fallback_using_fork_pushremote(mut repo: TestRepo)
     );
 }
 
+/// A GitHub Enterprise remote with no `forge.hostname`: `gh pr list` takes its
+/// host from the remote, but `gh api` asks gh's default host unless told
+/// otherwise, so a branch with no PR must look up its commit's check runs with
+/// `--hostname <remote host>` when gh holds a login there. Without a login (an
+/// SSH alias such as `github-personal`, #1790) gh's default host stays.
+#[rstest]
+#[case::authed_host(true)]
+#[case::unauthed_host(false)]
+fn test_list_full_commit_checks_pass_enterprise_hostname(
+    mut repo: TestRepo,
+    #[case] gh_authed: bool,
+) {
+    repo.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.example.com/test-owner/test-repo.git",
+    ]);
+    repo.add_worktree("feature");
+    setup_tracking_for_all_branches(&repo, "origin");
+    let head_sha = branch_sha(&repo, "feature");
+
+    let mock_bin = setup_mock_gh_with_api_data(
+        &repo,
+        "[]",
+        &[(
+            &format!("api repos/test-owner/test-repo/commits/{head_sha}/check-runs"),
+            "[]",
+        )],
+    );
+    if !gh_authed {
+        MockConfig::new("gh")
+            .version("gh version 2.0.0 (mock)")
+            .command("pr list", MockResponse::output("[]"))
+            .command("api", MockResponse::output("[]"))
+            .command("_default", MockResponse::exit(1))
+            .write(&mock_bin);
+    }
+
+    let call_log = worktrunk::testing::tempdir().unwrap();
+    let mut cmd = make_snapshot_cmd(&repo, "list", &["--full"], None);
+    configure_mock_ci_env(&mut cmd, &mock_bin);
+    cmd.env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path());
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "wt list --full should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls = mock_calls(call_log.path(), "gh");
+    let check_runs = format!("api repos/test-owner/test-repo/commits/{head_sha}/check-runs");
+    let call = calls
+        .iter()
+        .find(|call| call.starts_with(&check_runs))
+        .unwrap_or_else(|| panic!("feature's check runs are looked up. calls: {calls:#?}"));
+    assert_eq!(
+        call.contains("--hostname github.example.com"),
+        gh_authed,
+        "check-runs call: {call}"
+    );
+    // The login check runs once per host, not once per branch looked up.
+    let logins = calls
+        .iter()
+        .filter(|call| call.starts_with("auth token"))
+        .count();
+    assert_eq!(logins, 1, "gh calls: {calls:#?}");
+}
+
 /// A branch whose head is on no remote gets no lookup by commit SHA: the
 /// forge has no such commit and answers with an error, which would otherwise
 /// show the error indicator on ordinary unpushed work. A pushed branch against
@@ -1305,12 +1378,45 @@ fn test_list_full_with_azure_passed_pipeline(mut repo: TestRepo) {
         "id": 4242,
         "status": "completed",
         "result": "succeeded",
-        "sourceVersion": "{}"
+        "sourceVersion": "{}",
+        "repository": {{"id": "1111", "type": "TfsGit", "name": "test-repo"}}
     }}]"#,
         head_sha
     );
 
     run_azure_ci_status_test(&mut repo, "azure_pipeline_passed", "[]", &runs_json);
+}
+
+/// `az pipelines runs list` has no repository filter, so a project's runs on a
+/// same-named branch arrive from every repository in it. A newer run from a
+/// sibling repository must not stand in for this repository's own run.
+#[rstest]
+fn test_list_full_azure_pipeline_skips_sibling_repository(mut repo: TestRepo) {
+    let head_sha = setup_azure_repo_with_feature(&mut repo);
+
+    let runs_json = format!(
+        r#"[{{
+        "id": 5000,
+        "status": "completed",
+        "result": "failed",
+        "sourceVersion": "0000000000000000000000000000000000000000",
+        "repository": {{"id": "2222", "type": "TfsGit", "name": "other-repo"}}
+    }}, {{
+        "id": 4242,
+        "status": "completed",
+        "result": "succeeded",
+        "sourceVersion": "{}",
+        "repository": {{"id": "1111", "type": "TfsGit", "name": "test-repo"}}
+    }}]"#,
+        head_sha
+    );
+
+    run_azure_ci_status_test(
+        &mut repo,
+        "azure_pipeline_skips_sibling_repository",
+        "[]",
+        &runs_json,
+    );
 }
 
 /// A pipeline run from a different SHA than local HEAD is marked stale (dimmed).
@@ -1322,7 +1428,8 @@ fn test_list_full_with_azure_stale_pipeline(mut repo: TestRepo) {
         "id": 4242,
         "status": "completed",
         "result": "succeeded",
-        "sourceVersion": "0000000000000000000000000000000000000000"
+        "sourceVersion": "0000000000000000000000000000000000000000",
+        "repository": {"id": "1111", "type": "TfsGit", "name": "test-repo"}
     }]"#;
 
     run_azure_ci_status_test(&mut repo, "azure_stale_pipeline", "[]", runs_json);
@@ -1438,6 +1545,15 @@ fn setup_gitea_repo_with_feature(repo: &mut TestRepo) -> String {
     branch_sha(repo, "feature")
 }
 
+/// Every local branch, each of which is a same-repo branch in the Gitea fixtures
+/// and so sends its own `head=<branch>` filter.
+fn local_branch_names(repo: &TestRepo) -> Vec<String> {
+    repo.git_output(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Run a Gitea CI status test with the given `tea api .../pulls` and
 /// `tea api .../commits/{sha}/status` mock responses, each an
 /// `(HTTP status, body)` pair.
@@ -1448,7 +1564,17 @@ fn run_gitea_ci_status_test(
     pulls: (&str, &str),
     status: (&str, &str),
 ) {
-    repo.setup_mock_tea_with_ci_data("owner", "test-repo", head_sha, pulls, status);
+    repo.setup_mock_tea_with_ci_data(
+        "owner",
+        "test-repo",
+        head_sha,
+        &local_branch_names(repo)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        pulls,
+        status,
+    );
 
     let settings = setup_snapshot_settings(repo);
     settings.bind(|| {
@@ -1590,6 +1716,10 @@ fn gitea_ci_status_stderr(repo: &mut TestRepo, head_sha: &str, pulls: (&str, &st
         "owner",
         "test-repo",
         head_sha,
+        &local_branch_names(repo)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         pulls,
         ("200 OK", r#"{"state":"","total_count":0}"#),
     );
@@ -1716,6 +1846,7 @@ fn test_list_remotes_full_with_gitea_remote_branch(mut repo: TestRepo) {
         "forkowner",
         "test-repo",
         &head_sha,
+        &[],
         ("200 OK", "[]"),
         ("200 OK", r#"{"state":"success","total_count":1}"#),
     );
@@ -1784,6 +1915,7 @@ fn test_list_full_with_gitea_fork_pr(mut repo: TestRepo) {
         "upstream",
         "test-repo",
         &head_sha,
+        &[],
         ("200 OK", &pulls_json),
         ("200 OK", r#"{"state":"success","total_count":1}"#),
     );

@@ -37,8 +37,7 @@
 //!    the graceful `git fsmonitor--daemon stop` IPC request, then verifies the
 //!    daemon is actually gone and force-kills it by PID if it has wedged.
 //!    Without this, a daemon that has stopped answering its socket leaks
-//!    forever once its worktree is removed. With fsmonitor configured, the
-//!    clean check then reruns without it, catching writes during shutdown.
+//!    forever once its worktree is removed.
 //! 3. **Fast-path trash staging.** The worktree directory is renamed into
 //!    `<git-common-dir>/wt/trash/<name>-<timestamp>/`. Same-filesystem renames
 //!    are instant metadata operations, so the user's workspace clears
@@ -57,19 +56,20 @@
 //!    - [`ForceDelete`](BranchDeletionMode::ForceDelete): run `branch -D`
 //!      without the integration check.
 //!
-//! # The dirty-worktree gate
+//! # The dirty-worktree gate follows git
 //!
-//! Under `core.fsmonitor` the daemon answers step 1's `git status`, as it
-//! answers `git worktree remove`'s. That first gate refuses a dirty worktree
-//! cheaply and leaves its daemon running.
+//! Under `core.fsmonitor` the daemon answers step 1's `git status`, so a
+//! daemon returning a stale clean answer would let removal delete uncommitted
+//! work. That is git's own line, not a gap in `wt`: `git worktree remove`
+//! refuses a dirty worktree off the same daemon-served status, and on detected
+//! event loss the builtin daemon forces a client rescan or exits. A stale
+//! clean answer therefore requires an *undetected* loss, which lies to the
+//! user's own `git status` in that worktree just as readily.
 //!
-//! Stopping the daemon is `wt`'s own step, not git's, and it opens a window
-//! git's gate never has: writes during the shutdown. So with fsmonitor
-//! configured the gate runs again after the stop, rescanning without the
-//! daemon, and that rescan is what a clean removal passes. It costs one full
-//! re-stat per removal where fsmonitor is configured, and also catches a
-//! stale clean answer from the daemon, which makes `wt` stricter there than
-//! `git worktree remove`. (`--no-optional-locks` cannot replace the rescan: it
+//! Matching git is the decision. Scoping `-c core.fsmonitor=` to that one call
+//! would make `wt` stricter than the command it replaces, and would restore
+//! the full re-stat the ordering above avoids — the dominant per-removal cost
+//! at rust-lang/rust scale. (`--no-optional-locks` is not that knob: it
 //! governs index-lock acquisition, and git still queries the daemon under it.)
 //!
 //! # Example
@@ -158,9 +158,12 @@ const FSMONITOR_LSOF_TIMEOUT: Duration = Duration::from_secs(2);
 /// only ever reach that worktree's own daemon, never another worktree's.
 pub fn stop_fsmonitor_daemon(worktree: &WorkingTree) {
     // Graceful path first: a healthy daemon exits cleanly on this IPC request.
+    // `worktree` is a `wt`-chosen worktree, so an inherited `GIT_DIR` would
+    // address the invoking worktree's daemon instead.
     let _ = Cmd::new("git")
         .args(["fsmonitor--daemon", "stop"])
         .current_dir(worktree.path())
+        .scrub_git_discovery_env()
         .context(crate::git::repository::path_to_logging_context(
             worktree.path(),
         ))
@@ -442,11 +445,12 @@ pub fn remove_worktree_with_cleanup(
 ///
 /// # Why this order
 ///
-/// The gate runs **before** the daemon stop so a dirty worktree is refused off
-/// the daemon's cheap answer, with its daemon left running. With fsmonitor
-/// configured it runs once more after the stop, rescanning, to catch writes
-/// during the shutdown — see "The dirty-worktree gate" in the
-/// [module-level docs](self).
+/// The gate runs **before** the daemon stop because the fsmonitor daemon
+/// serves its `git status`; stopping first would force a full re-stat, the
+/// dominant per-removal cost on a large repo. That the gate therefore trusts
+/// the daemon is a deliberate match to `git worktree remove`, whose own gate
+/// trusts it identically — see "The dirty-worktree gate follows git" in the
+/// [module-level docs](self) for why that is the decision and not a gap.
 ///
 /// The daemon stop runs **before** the rename because on Windows the daemon
 /// holds a handle on the worktree that would fail it, and git's graceful stop
@@ -541,14 +545,7 @@ pub fn stage_worktree_removal(
         worktree.ensure_clean("remove worktree", branch, true)?;
     }
 
-    stop_fsmonitor_daemon(&worktree);
-
-    // The daemon answered the gate above, and a write can land while it shuts
-    // down. Recheck without it; with fsmonitor configured, a plain status
-    // would start a new daemon in the worktree about to go.
-    if !force_worktree && repo.is_builtin_fsmonitor_enabled() {
-        worktree.ensure_clean_without_fsmonitor("remove worktree", branch, true)?;
-    }
+    stop_fsmonitor_daemon(&repo.worktree_at(worktree_path));
 
     // Read HEAD while the directory still exists; the log is what recovers
     // the branch tip once both are gone.
@@ -599,38 +596,14 @@ fn log_removal(
     }
 }
 
-/// Find a registered worktree contained in `worktree_path`, using a fresh
-/// registry read. Ignored nested worktrees are invisible to `ensure_clean`,
-/// but renaming or removing their parent would destroy their independent work.
-/// Canonical paths catch registrations made through symlinks; a missing entry
-/// has no directory to protect, while other resolution errors fail closed.
+/// [`Repository::worktree_nested_in`] against a fresh registry read.
 ///
-/// Called only by merge cleanup: once while deciding whether to remove, then
-/// again after approved pre-remove hooks and before the final removal gates.
-/// Keep this live registry read out of `stage_worktree_removal`: batch prune
-/// staging must not wait for another removal's registry teardown (#3954).
+/// Planning asks its own inventory. Merge cleanup also asks after approved
+/// pre-remove hooks, before the final removal gates, which is why this reads
+/// afresh. Keep this live registry read out of `stage_worktree_removal`: batch
+/// prune staging must not wait for another removal's registry teardown (#3954).
 pub fn nested_worktree(repo: &Repository, worktree_path: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let root =
-        dunce::canonicalize(worktree_path).context("Failed to resolve worktree for removal")?;
-    let fresh_repo = Repository::at(repo.discovery_path())?;
-    for worktree in fresh_repo.list_worktrees()? {
-        let path = match dunce::canonicalize(&worktree.path) {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Failed to resolve worktree @ {}",
-                        format_path_for_display(&worktree.path)
-                    )
-                });
-            }
-        };
-        if path != root && path.starts_with(&root) {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
+    Repository::at(repo.discovery_path())?.worktree_nested_in(worktree_path)
 }
 
 /// Rename a worktree into `<git-common-dir>/wt/trash/` and prune git metadata.

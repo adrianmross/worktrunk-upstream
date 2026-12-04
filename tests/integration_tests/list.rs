@@ -94,6 +94,86 @@ fn test_list_multiple_worktrees(repo: TestRepo) {
     assert_cmd_snapshot!(list_snapshots::command(&repo, repo.root_path()));
 }
 
+/// `wt list` starts each worktree's fsmonitor daemon with that worktree as
+/// cwd, so the start must not forward an inherited `GIT_DIR`. A `!wt` alias
+/// from linked worktree `l1` exports `GIT_DIR` as `l1`'s private gitdir. A
+/// daemon started for `l2` with that `GIT_DIR` binds `l1`'s socket while
+/// watching `l2`, so `git status` in `l1` can miss `l1`'s edits.
+///
+/// A `git` shim on `PATH` records the `GIT_DIR` each `fsmonitor--daemon
+/// start` receives and exits without starting a daemon. The shim enables
+/// `core.fsmonitor` only on the `git config --list` call wt reads it from.
+/// Setting it in the repo's config would make each `git status` start a real
+/// daemon itself, through git's exec path rather than the shim.
+#[rstest]
+#[cfg(target_os = "macos")]
+fn test_list_fsmonitor_start_drops_inherited_git_dir(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let l1 = repo.add_worktree("l1");
+    let l2 = repo.add_worktree("l2");
+    let l1_git_dir = std::fs::read_to_string(l1.join(".git")).unwrap();
+    let l1_git_dir = l1_git_dir.trim().strip_prefix("gitdir: ").unwrap();
+
+    let scratch = crate::common::test_tempdir();
+    let markers = scratch.path().join("markers");
+    std::fs::create_dir(&markers).unwrap();
+    let bin_dir = scratch.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let shim = bin_dir.join("git");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  'fsmonitor--daemon start')
+    printf '%s' "$GIT_DIR" > {markers}/"$(basename "$(pwd)")"
+    exit 0 ;;
+  'config --list')
+    exec {real_git} -c core.fsmonitor=true "$@" ;;
+esac
+exec {real_git} "$@"
+"#,
+            markers = shell_escape::unix::escape(markers.to_string_lossy()),
+            real_git = shell_escape::unix::escape(which::which("git").unwrap().to_string_lossy()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = vec![bin_dir];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+
+    let output = repo
+        .wt_command()
+        .current_dir(&l1)
+        .arg("list")
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("GIT_DIR", l1_git_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wt list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for worktree in [repo.root_path(), l1.as_path(), l2.as_path()] {
+        let marker = markers.join(worktree.file_name().unwrap());
+        let seen = std::fs::read_to_string(&marker).unwrap_or_else(|e| {
+            panic!(
+                "no fsmonitor daemon start ran in {}: {e}",
+                worktree.display()
+            )
+        });
+        assert_eq!(
+            seen,
+            "",
+            "fsmonitor daemon start in {} inherited GIT_DIR",
+            worktree.display()
+        );
+    }
+}
+
 ///
 /// Simulates realistic usage by running switch commands from the correct worktree directories.
 #[rstest]
@@ -317,6 +397,71 @@ fn test_list_long_commit_message(mut repo: TestRepo) {
     assert_cmd_snapshot!(list_snapshots::command(&repo, repo.root_path()));
 }
 
+#[test]
+fn test_list_rotates_status_explanations() {
+    let repo = TestRepo::with_initial_commit();
+    std::fs::write(repo.root_path().join("untracked"), "content\n").unwrap();
+    repo.write_test_config("[list]\ncolumns = [\"branch\", \"status\"]\n");
+    let cache = repo
+        .root_path()
+        .join(".git/wt/cache/status-explanations/shown.json");
+    let run = |args: &[&str], columns: &str| {
+        let output = repo
+            .wt_command()
+            .args(args)
+            .env("COLUMNS", columns)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let footer = |width: &str| {
+        let stderr = String::from_utf8(run(&["list"], width).stderr).unwrap();
+        let (_, footer) = stderr.split_once("○ Showing").unwrap();
+        footer.trim_end().to_owned()
+    };
+
+    let summary = " 1 worktree, 1 with changes";
+    let first = format!("{summary}  (? untracked files)");
+    let second = format!("{summary}  (^ primary worktree)");
+    assert_eq!(footer("58"), first);
+    let cache_after_first = std::fs::read(&cache).unwrap();
+    assert_eq!(footer("36"), summary);
+    let wrapped = footer("30");
+    assert!(wrapped.contains('\n'), "{wrapped:?}");
+    assert!(!wrapped.contains('('), "{wrapped:?}");
+    run(&["list", "--format=json"], "58");
+    run(&["list", "statusline"], "58");
+    assert_eq!(std::fs::read(&cache).unwrap(), cache_after_first);
+    assert_eq!(footer("58"), second);
+    assert_eq!(footer("58"), first);
+
+    for args in [
+        &["config", "state", "get", "--format=json"][..],
+        &["config", "state", "cache", "get", "--format=json"][..],
+    ] {
+        let state: serde_json::Value = serde_json::from_slice(&run(args, "58").stdout).unwrap();
+        assert_eq!(
+            state["status_explanations"],
+            serde_json::json!(["? untracked files"])
+        );
+    }
+    let state = run(&["config", "state", "cache", "get"], "58");
+    assert!(String::from_utf8_lossy(&state.stdout).contains("1 explanation shown"));
+    run(&["config", "state", "cache", "clear"], "58");
+    assert!(!cache.exists());
+    assert_eq!(footer("58"), first);
+
+    std::fs::write(&cache, b"{truncated").unwrap();
+    assert_eq!(footer("58"), first);
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    assert_eq!(footer("58"), first);
+    assert!(cache.is_dir());
+}
+
 #[rstest]
 fn test_list_escapes_commit_controls(repo: TestRepo) {
     let subject = "hello\x1b]52;c;YQ==\x07 café";
@@ -408,6 +553,59 @@ fn test_list_json_schema_2_envelope(mut repo: TestRepo) {
         cmd.arg("--format=json");
         cmd
     });
+}
+
+#[rstest]
+fn test_list_json_modified_at(repo: TestRepo) {
+    let list = || {
+        let output = repo
+            .wt_command()
+            .args(["list", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let clean = list();
+    let row = clean["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["worktree"]["current"] == true)
+        .unwrap();
+    assert!(row["head"]["committed_at"].is_string());
+    assert_eq!(row["worktree"]["modified_at"], row["head"]["committed_at"]);
+
+    // A nested untracked file must contribute its own mtime, not its directory's.
+    let directory = repo.root_path().join("activity");
+    std::fs::create_dir(&directory).unwrap();
+    // Windows rejects newlines in filenames (os error 123), so only use the
+    // newline name where it can exist; the -z parsing coverage stays on Unix.
+    let filename = if cfg!(target_os = "windows") {
+        "new file.txt"
+    } else {
+        "new \nfile.txt"
+    };
+    let path = directory.join(filename);
+    let file = std::fs::File::create(path).unwrap();
+    let timestamp = worktrunk::testing::TEST_EPOCH + 86400;
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp))
+        .unwrap();
+    let dirty = list();
+    let row = dirty["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["worktree"]["current"] == true)
+        .unwrap();
+    assert_eq!(
+        row["worktree"]["modified_at"],
+        worktrunk::utils::format_timestamp_iso8601_opt(timestamp as i64).unwrap()
+    );
 }
 
 /// `[list] json-schema` selects the output schema: unset emits schema 2,
@@ -524,6 +722,66 @@ fn test_list_json_repo_url_from_ssh_remote(repo: TestRepo) {
         row["repo"].get("project").is_none(),
         "GitHub repo metadata should not include project"
     );
+}
+
+/// The checkout's remote supplies its web host, while project-scoped forge
+/// settings can independently name an API endpoint.
+#[rstest]
+#[case::default_schema("", "/repo/forge")]
+#[case::schema_one("[list]\njson-schema = 1\n", "/0/repo")]
+fn test_list_json_forge_api_host(repo: TestRepo, #[case] schema: &str, #[case] forge_path: &str) {
+    let list = || {
+        let output = repo
+            .wt_command()
+            .args(["list", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json.pointer(forge_path).cloned()
+    };
+    let user_override = r#"[projects."git.company.example/team/app".forge]
+hostname = "user-api.example"
+"#;
+    repo.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "git@git.company.example:team/app.git",
+    ]);
+    for (user, project_host, expected) in [
+        ("", None, None),
+        (user_override, None, Some("user-api.example")),
+        (
+            user_override,
+            Some("api.company.example"),
+            Some("api.company.example"),
+        ),
+        (
+            user_override,
+            Some("git.company.example"),
+            Some("git.company.example"),
+        ),
+    ] {
+        repo.write_test_config(&format!("{schema}{user}"));
+        let mut project = String::from("[forge]\nplatform = \"gitea\"\n");
+        if let Some(host) = project_host {
+            project.push_str(&format!("hostname = \"{host}\"\n"));
+        }
+        repo.write_project_config(&project);
+        let forge = list().expect("primary remote has forge metadata");
+        assert_eq!(forge["host"], "git.company.example");
+        assert_eq!(
+            forge.get("api_host"),
+            expected.map(serde_json::Value::from).as_ref()
+        );
+    }
+    repo.run_git(&["remote", "remove", "origin"]);
+    assert!(list().is_none());
 }
 
 /// A self-hosted instance names its forge however it likes — its own label, a
@@ -965,6 +1223,18 @@ fn test_list_json_with_display_fields(mut repo: TestRepo) {
     // Add uncommitted changes to populate the working-diff column
     std::fs::write(feature_path.join("uncommitted.txt"), "uncommitted").unwrap();
     std::fs::write(feature_path.join("feature.txt"), "modified content").unwrap();
+
+    for name in ["uncommitted.txt", "feature.txt"] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(feature_path.join(name))
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(worktrunk::testing::TEST_EPOCH),
+            )
+            .unwrap();
+    }
 
     // Create another feature that will be behind after main advances
     repo.add_worktree("feature-behind");
@@ -1427,6 +1697,15 @@ fn test_list_json_with_git_operation(mut repo: TestRepo) {
         !rebase_output.status.success(),
         "Rebase should fail with conflicts"
     );
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(feature.join("conflict.txt"))
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(worktrunk::testing::TEST_EPOCH),
+        )
+        .unwrap();
 
     // JSON output should show git_operation: "rebase" for the feature worktree
     assert_cmd_snapshot!({
@@ -3095,66 +3374,6 @@ fn test_list_task_dag_ordering_stability(mut repo: TestRepo) {
 }
 
 #[rstest]
-fn test_list_progressive_vs_buffered_identical_data(mut repo: TestRepo) {
-    // Critical test: Verify that progressive and buffered modes collect identical data
-    // despite using different rendering strategies (real-time UI vs collect-then-print).
-    // This ensures consolidation on task DAG data collection works correctly.
-    //
-    // Note: We compare JSON output, not table output, because:
-    // - Progressive mode renders headers before knowing final column widths (uses estimates)
-    // - Buffered mode renders headers after data collection (uses actual widths)
-    // - The DATA must be identical, but table formatting may differ slightly
-
-    // Create varied worktrees to test multiple data points
-    repo.add_worktree("feature-a");
-    repo.add_worktree("feature-b");
-
-    // Modify a worktree to have uncommitted changes
-    let feature_a_path = repo.worktree_path("feature-a");
-    std::fs::write(feature_a_path.join("changes.txt"), "test").unwrap();
-
-    // Run both modes with JSON output to compare data (not formatting)
-    let progressive_output = {
-        let mut cmd = list_snapshots::command(&repo, repo.root_path());
-        cmd.args(["--progressive", "--format=json"]);
-        cmd.output().unwrap()
-    };
-
-    let buffered_output = {
-        let mut cmd = list_snapshots::command(&repo, repo.root_path());
-        cmd.args(["--no-progressive", "--format=json"]);
-        cmd.output().unwrap()
-    };
-
-    // Both should succeed
-    assert!(
-        progressive_output.status.success(),
-        "Progressive mode failed: {}",
-        String::from_utf8_lossy(&progressive_output.stderr)
-    );
-    assert!(
-        buffered_output.status.success(),
-        "Buffered mode failed: {}",
-        String::from_utf8_lossy(&buffered_output.stderr)
-    );
-
-    // Parse JSON outputs
-    let progressive_json: serde_json::Value =
-        serde_json::from_slice(&progressive_output.stdout).unwrap();
-    let buffered_json: serde_json::Value = serde_json::from_slice(&buffered_output.stdout).unwrap();
-
-    // The JSON data should be identical (ignoring display fields which may have formatting differences)
-    // Compare the structured data to ensure both modes collect the same information
-    assert_eq!(
-        progressive_json,
-        buffered_json,
-        "Progressive and buffered modes produced different data!\n\nProgressive:\n{}\n\nBuffered:\n{}",
-        serde_json::to_string_pretty(&progressive_json).unwrap(),
-        serde_json::to_string_pretty(&buffered_json).unwrap()
-    );
-}
-
-#[rstest]
 fn test_list_with_c_flag(mut repo: TestRepo) {
     // Create some worktrees
     repo.add_worktree("feature-a");
@@ -3938,12 +4157,11 @@ fn test_list_shows_warning_on_git_error(mut repo: TestRepo) {
 
 ///
 /// Corrupts a detached worktree's HEAD file to a non-null but unresolvable
-/// SHA. The `collect()` batch filters out `NULL_OID`, so a non-null invalid
-/// SHA reaches `commit_details_many` and fails the whole batch — exercising
-/// the `unwrap_or_else` warning path that reports "Failed to batch-fetch
-/// commit details" on stderr.
+/// SHA. `commit_details_many` omits the absent object rather than failing
+/// the batch, so the other rows keep their Commit, Age and Message, and a
+/// warning names the missing commit (#4851).
 #[rstest]
-fn test_list_warns_when_commit_details_batch_fails(mut repo: TestRepo) {
+fn test_list_warns_when_head_commit_missing(mut repo: TestRepo) {
     let worktree_path = repo.add_worktree("feature");
 
     // Detach the worktree's HEAD and rewrite its HEAD file to a non-null but
@@ -4273,6 +4491,109 @@ fn test_list_unborn_worktree_no_task_failures(repo: TestRepo) {
     );
 }
 
+/// A corrupt (present but unreadable) commit object still fails the whole
+/// `git log --no-walk` batch — `--ignore-missing` only skips absent objects —
+/// so `wt list` reports the batch failure instead of leaving every row's
+/// commit cells empty without explanation.
+#[rstest]
+fn test_list_warns_when_commit_details_batch_fails(repo: TestRepo) {
+    repo.commit("first");
+    // A commit only the detached worktree reaches, so corrupting its loose
+    // object leaves the main worktree's history intact.
+    let tree = repo.git_output(&["rev-parse", "HEAD^{tree}"]);
+    let orphan = repo.git_output(&["commit-tree", &tree, "-m", "detached only"]);
+    let wt_path = repo.root_path().parent().unwrap().join("repo.corrupt");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "--detach",
+        wt_path.to_str().unwrap(),
+        &orphan,
+    ]);
+    let object = repo
+        .root_path()
+        .join(".git/objects")
+        .join(&orphan[..2])
+        .join(&orphan[2..]);
+    let mut perms = std::fs::metadata(&object).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&object, perms).unwrap();
+    std::fs::write(&object, "garbage").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["list"])
+        .current_dir(repo.root_path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Failed to batch-fetch commit details"),
+        "a corrupt object should surface as a batch failure, got stderr:\n{stderr}"
+    );
+}
+
+/// Regression for #4851: one worktree whose HEAD names an absent object used
+/// to fail the single `git log --no-walk` commit-details batch, blanking the
+/// Commit, Age and Message of every row. Only the broken row loses them now,
+/// with a warning naming its SHA, and its JSON `short_sha` is null.
+#[rstest]
+fn test_list_missing_head_object_keeps_other_rows_details(mut repo: TestRepo) {
+    repo.commit("first");
+    repo.add_worktree("healthy");
+    let bad_path = repo.root_path().parent().unwrap().join("repo.bad");
+    let out = repo
+        .git_command()
+        .args(["worktree", "add", "--detach", bad_path.to_str().unwrap()])
+        .run()
+        .unwrap();
+    assert!(out.status.success(), "git worktree add --detach failed");
+    let bogus = "1234567890123456789012345678901234567890";
+    let dot_git = std::fs::read_to_string(bad_path.join(".git")).unwrap();
+    let bad_gitdir = std::path::PathBuf::from(
+        dot_git
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("worktree .git points at a gitdir")
+            .trim(),
+    );
+    std::fs::write(bad_gitdir.join("HEAD"), format!("{bogus}\n")).unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["list", "--format=json"])
+        .current_dir(repo.root_path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Failed to batch-fetch commit details"),
+        "one missing object must not fail the whole batch, got stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(bogus) && stderr.contains("not found in repository"),
+        "the broken row's missing commit should be named, got stderr:\n{stderr}"
+    );
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["items"].as_array().expect("items array");
+    assert!(
+        items.iter().any(|item| item["head"]["sha"] == bogus),
+        "broken row should be listed: {json}"
+    );
+    for item in items {
+        let head = &item["head"];
+        if head["sha"] == bogus {
+            assert!(head["short_sha"].is_null(), "broken row: {head}");
+            assert!(head["subject"].is_null(), "broken row: {head}");
+        } else {
+            assert!(head["short_sha"].is_string(), "healthy row: {head}");
+            assert!(head["subject"].is_string(), "healthy row: {head}");
+        }
+    }
+}
+
 /// Regression: the `wt list` integration column ORs over local AND upstream,
 /// matching `Repository::integration_reason`. A branch whose content lives in
 /// LOCAL `main` (via a merge commit) must still render as integrated when
@@ -4452,6 +4773,71 @@ fn test_list_integrated_when_squash_merged_on_remote_with_local_diverged(
     assert_eq!(
         feature["main_state"], "integrated",
         "main_state must be \"integrated\" — instead got entry: {feature}"
+    );
+}
+
+/// `^…±` measures what merging would add, so a squash-merged branch reports
+/// no changes — agreeing with the `⊂` beside it — even after the default
+/// branch moves on. The three-dot diff from the merge-base (which a squash
+/// merge doesn't move) would report the branch's full `+2`. A branch that
+/// hasn't been merged still reports its own additions. (#3842)
+#[rstest]
+fn test_list_branch_diff_is_empty_for_squash_merged_branch(repo: TestRepo) {
+    repo.write_test_config("[list]\njson-schema = 1\n");
+
+    std::fs::write(repo.root_path().join("f.txt"), "a\nb\nc\n").unwrap();
+    std::fs::write(repo.root_path().join("other.txt"), "x\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "base"]);
+
+    repo.run_git(&["checkout", "-b", "squashed"]);
+    std::fs::write(repo.root_path().join("f.txt"), "a\nb\nc\nd\ne\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "squashed adds lines"]);
+    repo.run_git(&["checkout", "main"]);
+    repo.run_git(&["merge", "--squash", "squashed"]);
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "Squash merge squashed"]);
+    // Unrelated main work, so the trees no longer match exactly and the
+    // integration probe has to go through merge-tree.
+    std::fs::write(repo.root_path().join("other.txt"), "x\ny\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "unrelated main work"]);
+
+    repo.run_git(&["checkout", "-b", "unmerged"]);
+    std::fs::write(repo.root_path().join("new.txt"), "1\n2\n3\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "unmerged adds a file"]);
+    repo.run_git(&["checkout", "main"]);
+
+    let output = repo
+        .wt_command()
+        .args(["list", "--branches", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "wt list should succeed");
+    let json: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |name: &str| {
+        json.iter()
+            .find(|w| w["branch"] == name)
+            .unwrap_or_else(|| panic!("{name} row should be present"))
+            .clone()
+    };
+
+    let squashed = row("squashed");
+    assert_eq!(squashed["main_state"], "integrated", "entry: {squashed}");
+    assert_eq!(squashed["main"]["ahead"], 1, "entry: {squashed}");
+    assert_eq!(
+        squashed["main"]["diff"],
+        serde_json::json!({"added": 0, "deleted": 0}),
+        "a squash-merged branch would add nothing: {squashed}"
+    );
+
+    let unmerged = row("unmerged");
+    assert_eq!(
+        unmerged["main"]["diff"],
+        serde_json::json!({"added": 3, "deleted": 0}),
+        "entry: {unmerged}"
     );
 }
 

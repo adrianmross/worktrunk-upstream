@@ -14,7 +14,7 @@ Requires `wt` v0.81.0 or later ([worktrunk.dev](https://worktrunk.dev)).
 
 Every hook runs `wt config plugins claude hook` through `hooks/wt.sh`; that subcommand reads Claude Code's hook payload and acts on its event:
 
-- **Activity markers**: `UserPromptSubmit`, `Notification`, `Stop`, and `PreToolUse` on `AskUserQuestion` set the branch's marker with `wt config state marker set`; `SessionEnd` clears it.
+- **Activity markers**: `UserPromptSubmit`, `Notification`, `Stop`, and `PreToolUse` on `AskUserQuestion` set the branch's marker; `SessionEnd` clears it.
 - **Worktree creation and removal**: when Claude Code creates or removes a worktree, the `WorktreeCreate` and `WorktreeRemove` hooks run `wt switch --create` (plain `wt switch` when the branch already exists, which returns its worktree) and `wt remove` in place of Claude Code's own `git worktree` commands, so the worktree follows worktrunk's path layout and runs the project's approved worktrunk hooks.
 - **`EnterWorktree` approval**: the `PermissionRequest` hook allows an `EnterWorktree` call without a dialog when its path is a worktree of the current repository at the location worktrunk's `worktree-path` template gives its branch. Every other request shows Claude Code's usual dialog and sets the branch's marker to 💬 while it waits.
 
@@ -26,7 +26,7 @@ The 🤖 and 💬 markers appear in `wt list` output, making it easy to see whic
 
 **Set up LLM commit message generation**
 
-The configuration skill guides through configuring an AI tool (Claude Code, Codex, llm, or aichat) and adding `[commit.generation]` to the user config so `wt merge` can auto-generate commit messages.
+The configuration skill guides through configuring an AI tool (Claude Code, Codex, OpenCode, or Pi) and adding `[commit.generation]` to the user config so `wt merge` can auto-generate commit messages.
 
 **Add pre-start hooks to run npm install automatically**
 

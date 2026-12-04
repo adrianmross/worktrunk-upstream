@@ -73,18 +73,6 @@ static DOCS_SNAPSHOT_MARKER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 /// Regex for HASH placeholder (used by shell_wrapper tests)
 static HASH_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[HASH\]").unwrap());
 
-/// Regex for TMPDIR paths with branch suffix (e.g., [TMPDIR]/repo.fix-auth)
-static TMPDIR_BRANCH_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[TMPDIR\]/repo\.([^\s/]+)").unwrap());
-
-/// Regex for TMPDIR paths without branch suffix (e.g., [TMPDIR]/repo at end or followed by space/newline)
-/// Matches [TMPDIR]/repo when followed by end-of-string, whitespace, or non-word character (but not dot)
-static TMPDIR_MAIN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[TMPDIR\]/repo(\s|$)").unwrap());
-
-/// Regex for REPO placeholder
-static REPO_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[REPO\]").unwrap());
-
 /// Regex for _REPO_ placeholder (used in insta-cmd snapshots)
 /// Matches _REPO_ followed by optional .branch suffix
 static REPO_UNDERSCORE_REGEX: LazyLock<Regex> =
@@ -315,16 +303,10 @@ fn extract_command_from_snapshot(content: &str) -> Option<String> {
 ///
 /// Transforms:
 /// - `[HASH]` → `a1b2c3d`
-/// - `[TMPDIR]/repo.branch` → `../repo.branch`
-/// - `[TMPDIR]/repo` → `../repo`
-/// - `[REPO]` → `../repo`
 /// - `_REPO_` → `~/repo` (worktree path; tilde so it reads as a path, not a project name)
 /// - `_REPO_.branch` → `~/repo.branch`
 fn replace_placeholders(content: &str) -> String {
     let content = HASH_REGEX.replace_all(content, "a1b2c3d");
-    let content = TMPDIR_BRANCH_REGEX.replace_all(&content, "../repo.$1");
-    let content = TMPDIR_MAIN_REGEX.replace_all(&content, "../repo$1");
-    let content = REPO_REGEX.replace_all(&content, "../repo");
     // Handle _REPO_.branch -> ~/repo.branch and _REPO_ -> ~/repo
     REPO_UNDERSCORE_REGEX
         .replace_all(&content, |caps: &regex::Captures| {
@@ -2214,8 +2196,8 @@ fn test_skill_fragments_follow_github_slugs() {
 /// core-plugins), so a symlink anywhere in the tree — a `skills` link at the
 /// top or one nested under `reference/` — ships no content, and a symlink
 /// also materializes as a plain text file on Windows checkouts.
-/// Repo-root `skills/` stays the authored home: Gemini reads it directly, and
-/// the earlier sync stages write into it.
+/// Repo-root `skills/` stays the authored home: `.well-known/agent-skills/`
+/// links into it, and the earlier sync stages write into it.
 fn sync_plugin_skills_mirror(project_root: &Path) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut updated_files = Vec::new();
@@ -2479,7 +2461,11 @@ fn sync_cli_mod_example_bodies(project_root: &Path) -> (Vec<String>, Vec<String>
 /// integration test can't import. Same reason `sync_command_pages` runs
 /// `--help-page`.
 ///
-/// A schemars upgrade rewrites this file. That shows up here as an ordinary
+/// Also generates `docs/public/schema/user-config.json` and
+/// `project-config.json`. Their config types live in the library crate, so
+/// those are generated directly instead of through the binary.
+///
+/// A schemars upgrade rewrites these files. That shows up here as an ordinary
 /// out-of-sync failure, which is the intent — a consumer's schema changing
 /// under a dependency bump should be a reviewed diff.
 fn sync_json_schema(project_root: &Path) -> (Vec<String>, Vec<String>) {
@@ -2507,10 +2493,28 @@ fn sync_json_schema(project_root: &Path) -> (Vec<String>, Vec<String>) {
         return (errors, updated_files);
     }
 
-    let rel_path = "docs/public/schema/list-v2.json";
-    let dst = project_root.join(rel_path);
-    if fs::read_to_string(&dst).unwrap_or_default() != generated {
-        write_tracked(&dst, &generated, rel_path, &mut updated_files);
+    let config_schemas = [
+        (
+            "docs/public/schema/user-config.json",
+            worktrunk::config::user_config_schema_document(),
+        ),
+        (
+            "docs/public/schema/project-config.json",
+            worktrunk::config::project_config_schema_document(),
+        ),
+    ];
+    // Same layout `wt list --print-schema` prints: pretty JSON plus a newline.
+    let documents = std::iter::once(("docs/public/schema/list-v2.json", generated)).chain(
+        config_schemas
+            .into_iter()
+            .map(|(path, schema)| (path, serde_json::to_string_pretty(&schema).unwrap() + "\n")),
+    );
+
+    for (rel_path, generated) in documents {
+        let dst = project_root.join(rel_path);
+        if fs::read_to_string(&dst).unwrap_or_default() != generated {
+            write_tracked(&dst, &generated, rel_path, &mut updated_files);
+        }
     }
 
     (errors, updated_files)
@@ -2812,7 +2816,7 @@ fn test_docs_are_in_sync() {
     tag("command pages", cmd_errors, cmd_files);
 
     // Step 2: Sync standalone docs files from snapshots.
-    // README extraction in step 5 reads these, so they must be current first.
+    // README extraction in step 6 reads these, so they must be current first.
     let mut docs_errors: Vec<String> = Vec::new();
     let mut docs_files: Vec<String> = Vec::new();
     for doc_file in STANDALONE_DOC_FILES {
@@ -2854,10 +2858,11 @@ fn test_docs_are_in_sync() {
     let (llms_errors, llms_files) = sync_llms_txt(project_root);
     tag("llms.txt", llms_errors, llms_files);
 
-    // Step 5b: Generate docs/public/schema/list-v2.json from the derived
-    // schema. Grouped here because it also writes docs/public/, but it reads
-    // the binary rather than the markdown pipeline, so it has no ordering
-    // dependency on the steps above.
+    // Step 5b: Generate docs/public/schema/*.json (list-v2 plus the user and
+    // project config schemas) from the derived schemas. Grouped here because
+    // it also writes docs/public/, but it reads the schemas from code rather
+    // than the markdown pipeline, so it has no ordering dependency on the
+    // steps above.
     let (schema_errors, schema_files) = sync_json_schema(project_root);
     tag("json schema", schema_errors, schema_files);
 

@@ -200,7 +200,7 @@ pub struct JsonMain {
     /// Commits behind default branch
     pub behind: usize,
 
-    /// Lines added/deleted vs default branch
+    /// Lines merging into the default branch would add/delete
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<JsonDiff>,
 }
@@ -620,6 +620,7 @@ mod tests {
                 url: "https://github.com/org/repo".to_string(),
                 provider: GitRepoProvider::GitHub,
                 host: "github.com".to_string(),
+                api_host: None,
                 owner: "org".to_string(),
                 name: "repo".to_string(),
                 project: None,
@@ -793,6 +794,7 @@ mod tests {
             locked: None,
             prunable: None,
             working_tree_diff: None,
+            newest_file_mtime: None,
             working_tree_status: None,
             has_conflicts: None,
             has_working_tree_conflicts: None,
@@ -1005,6 +1007,7 @@ mod tests {
             url: "https://github.com/owner/repo".to_string(),
             provider: GitRepoProvider::GitHub,
             host: "github.com".to_string(),
+            api_host: None,
             owner: "owner".to_string(),
             name: "repo".to_string(),
             project: None,
@@ -1053,6 +1056,7 @@ mod tests {
                 url: "https://github.com/org/repo".to_string(),
                 provider: GitRepoProvider::GitHub,
                 host: "github.com".to_string(),
+                api_host: None,
                 owner: "org".to_string(),
                 name: "repo".to_string(),
                 project: None,

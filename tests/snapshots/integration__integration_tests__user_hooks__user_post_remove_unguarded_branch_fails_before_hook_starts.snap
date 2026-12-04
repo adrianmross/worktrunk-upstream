@@ -1,10 +1,13 @@
 ---
-source: tests/integration_tests/config_show.rs
+source: tests/integration_tests/user_hooks.rs
 info:
   program: wt
   args:
-    - config
-    - show
+    - remove
+    - _REPO_.feature
+    - "--force"
+    - "--foreground"
+    - "--yes"
   env:
     APPDATA: "[TEST_CONFIG_HOME]"
     CLAUDE_CONFIG_DIR: "[TEST_CLAUDE_CONFIG]"
@@ -42,7 +45,7 @@ info:
     WORKTRUNK_TEST_DELAYED_STREAM_MS: "-1"
     WORKTRUNK_TEST_EPOCH: "1735776000"
     WORKTRUNK_TEST_FISH_INSTALLED: "0"
-    WORKTRUNK_TEST_GEMINI_INSTALLED: "1"
+    WORKTRUNK_TEST_GEMINI_INSTALLED: "0"
     WORKTRUNK_TEST_MOCK_CONFIG_DIR: "[TEST_MOCK_CONFIG]"
     WORKTRUNK_TEST_NUSHELL_ENV: "0"
     WORKTRUNK_TEST_OPENCODE_INSTALLED: "0"
@@ -54,29 +57,13 @@ info:
     WORKTRUNK_TEST_ZSH_INSTALLED: "0"
     XDG_CONFIG_HOME: "[TEST_CONFIG_HOME]"
 ---
-success: true
-exit_code: 0
+success: false
+exit_code: 1
 ----- stdout -----
-[36mUSER CONFIG[39m @ ~/.config/worktrunk/config.toml
-[107m [0m [2mworktree-path = [0m[2m[32m"../{{ repo }}.{{ branch }}"[0m
-[2m○[22m Optional system config not found @ [2m/etc/xdg/worktrunk/config.toml[22m
-
-[36mPROJECT CONFIG[39m @ _REPO_/.config/wt.toml
-[2m○[22m Identifier: [1m../origin[22m
-[2m○[22m Not found
-
-[36mSHELL INTEGRATION[39m
-[33m▲[39m [33mShell integration not configured[39m
-[2m↳[22m [2mTo configure, run [4mwt config shell install[24m[22m
-[107m [0m Invoked as: [1m[PROJECT_ROOT]/target/[BUILD_MODE]/wt[22m
-
-[36mGEMINI CLI[39m
-[2m○[22m Extension not installed
-[2m↳[22m [2mTo install, run [4mgemini extensions install https://github.com/max-sixty/worktrunk[24m[22m
-
-[36mOTHER[39m
-[2m○[22m wt: [1m[VERSION][22m
-[2m○[22m git: [1m[VERSION][22m
-[2m○[22m Hyperlinks: [1minactive[22m
 
 ----- stderr -----
+[36m◎[39m [36mRemoving worktree @ [1m_REPO_.feature[22m... (detached HEAD, no branch to delete)[39m
+[32m✓[39m [32mRemoved worktree @ [1m_REPO_.feature[22m (detached HEAD, no branch to delete)[39m [90m(3 files · [BYTES] B[39m[90m)[39m
+[31m✗[39m [31mFailed to expand post-remove user:forget: undefined variable branch @ line 1[39m
+[107m [0m echo {{ branch }} > ../postremove_forget.txt
+[2m↳[22m [2mAvailable variables: [4margs[24m, [4mcommit[24m, [4mcwd[24m, [4mdefault_branch[24m, [4mhook_name[24m, [4mhook_type[24m, [4mprimary_worktree_path[24m, [4mremote[24m, [4mremote_url[24m, [4mrepo[24m, [4mrepo_path[24m, [4mshort_commit[24m, [4mtarget[24m, [4mtarget_worktree_path[24m, [4mworktree[24m, [4mworktree_name[24m, [4mworktree_path[24m[22m

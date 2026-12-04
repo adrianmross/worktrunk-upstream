@@ -10,24 +10,93 @@ use worktrunk::path::paths_match;
 use worktrunk::shell_exec::Cmd;
 use worktrunk::styling::{eprintln, info_message, println, progress_message, success_message};
 
-use super::show::{claude_config_dir, is_claude_available, is_statusline_configured};
 use crate::commands::is_worktree_at_expected_path;
 use crate::output::print_json;
 use crate::output::prompt::{PromptResponse, prompt_yes_no_preview};
 
 const MARKETPLACE_SOURCE: &str = "max-sixty/worktrunk";
 const MARKETPLACE_NAME: &str = "worktrunk";
-/// `PLUGIN@MARKETPLACE` selector `claude plugin install` / `uninstall` take,
-/// and the `id` Claude Code lists the plugin under.
+const PLUGIN_NAME: &str = "worktrunk";
+/// `PLUGIN@MARKETPLACE` selector `claude plugin uninstall` takes, and the
+/// `id` Claude Code lists the plugin under.
 const PLUGIN_SELECTOR: &str = "worktrunk@worktrunk";
+
+/// Check if Claude Code CLI is available
+pub(super) fn is_claude_available() -> bool {
+    // Allow tests to override detection
+    if let Ok(val) = std::env::var("WORKTRUNK_TEST_CLAUDE_INSTALLED") {
+        return val == "1";
+    }
+    which::which("claude").is_ok()
+}
+
+/// Get the Claude Code config directory.
+///
+/// This locates `settings.json`, the one Claude Code file wt reads. It reads
+/// that file because it writes it: `install-statusline` merges the
+/// `statusLine` key in, and Claude Code has no command that reports the
+/// setting back. Everything else wt wants to know about a harness it asks the
+/// harness (see [`super::harness_listing`]).
+///
+/// Honors `CLAUDE_CONFIG_DIR`, which Claude Code uses to relocate its config
+/// away from the default `~/.claude`. A leading `~` in the value is expanded
+/// against the home directory; the shell normally expands it before the
+/// variable is set, so a literal `~` only reaches us when the variable is set
+/// in a non-shell context.
+fn claude_config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        if dir == "~" {
+            return worktrunk::path::home_dir();
+        }
+        if let Ok(rest) = Path::new(&dir).strip_prefix("~") {
+            return worktrunk::path::home_dir().map(|home| home.join(rest));
+        }
+        return Some(PathBuf::from(dir));
+    }
+    // Claude Code defaults to os.homedir(): USERPROFILE on Windows, not HOME.
+    worktrunk::path::home_dir().map(|home| home.join(".claude"))
+}
+
+/// Whether Claude Code's statusline runs worktrunk's.
+///
+/// The question is which subcommand the configured command invokes, so it's
+/// asked of the adjacent tokens `list statusline` — the binary answers the
+/// same whether it's `wt`, `git-wt`, or an absolute path. Matching on the
+/// binary alone accepted any command that merely spelled `wt ` somewhere
+/// (`newt status`), which reported a foreign statusline as worktrunk's and
+/// left `install-statusline` refusing to install.
+pub(super) fn is_statusline_configured() -> bool {
+    let Some(config_dir) = claude_config_dir() else {
+        return false;
+    };
+
+    let settings_file = config_dir.join("settings.json");
+    let Ok(content) = std::fs::read_to_string(&settings_file) else {
+        return false;
+    };
+
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+
+    json.get("statusLine")
+        .and_then(|s| s.get("command"))
+        .and_then(|c| c.as_str())
+        .is_some_and(|cmd| {
+            let tokens: Vec<&str> = cmd.split_whitespace().collect();
+            tokens.windows(2).any(|pair| pair == ["list", "statusline"])
+        })
+}
 
 /// Handle `wt config plugins claude install`
 pub fn handle_claude_install(yes: bool) -> anyhow::Result<()> {
     require_claude_cli()?;
 
-    // Only a confident `Some(true)` short-circuits. Both commands below are
-    // idempotent — Claude Code answers an already-installed plugin and an
-    // already-added marketplace with a success — so an answer wt could not
+    // Only a confident `Some(true)` short-circuits. The install below is
+    // idempotent — Claude Code answers an already-added marketplace and an
+    // already-installed plugin with a success — so an answer wt could not
     // read costs a redundant run rather than a wrong one.
     if is_plugin_installed() == Some(true) {
         eprintln!("{}", info_message("Plugin already installed"));
@@ -38,10 +107,10 @@ pub fn handle_claude_install(yes: bool) -> anyhow::Result<()> {
         match prompt_yes_no_preview(
             &cformat!("Install Worktrunk plugin for <bold>Claude Code</>?"),
             || {
-                let commands = format!(
-                    "claude plugin marketplace add {MARKETPLACE_SOURCE}\nclaude plugin install {PLUGIN_SELECTOR}"
+                let command = format!(
+                    "claude plugin install {PLUGIN_NAME} --marketplace {MARKETPLACE_SOURCE}"
                 );
-                eprintln!("{}", worktrunk::styling::format_bash_with_gutter(&commands));
+                eprintln!("{}", worktrunk::styling::format_bash_with_gutter(&command));
             },
         )? {
             PromptResponse::Accepted => {}
@@ -49,14 +118,19 @@ pub fn handle_claude_install(yes: bool) -> anyhow::Result<()> {
         }
     }
 
-    eprintln!("{}", progress_message("Adding plugin from marketplace..."));
+    // `--marketplace` adds the marketplace first when Claude Code doesn't
+    // have it yet (Claude Code 2.1.292 and later).
+    eprintln!("{}", progress_message("Installing plugin..."));
     super::run_plugin_cli(
         "claude",
-        &["plugin", "marketplace", "add", MARKETPLACE_SOURCE],
+        &[
+            "plugin",
+            "install",
+            PLUGIN_NAME,
+            "--marketplace",
+            MARKETPLACE_SOURCE,
+        ],
     )?;
-
-    eprintln!("{}", progress_message("Installing plugin..."));
-    super::run_plugin_cli("claude", &["plugin", "install", PLUGIN_SELECTOR])?;
 
     eprintln!("{}", success_message("Plugin installed"));
 
@@ -121,8 +195,14 @@ enum ClaudeHook {
     Stop {},
     SessionStart {},
     SessionEnd {},
-    WorktreeCreate { name: String },
-    WorktreeRemove { worktree_path: PathBuf },
+    WorktreeCreate {
+        name: String,
+        #[serde(default)]
+        cwd: PathBuf,
+    },
+    WorktreeRemove {
+        worktree_path: PathBuf,
+    },
 }
 
 /// The fields of a `PermissionRequest` payload the approval reads. Each
@@ -156,11 +236,15 @@ struct PermissionRequest {
 ///   worktree (see [`approves_enter_worktree`]) and otherwise marks the
 ///   session 💬 while the dialog waits. One hook does both because Claude Code
 ///   runs every matching hook in parallel.
-/// - `WorktreeCreate` runs `wt switch --create` and prints the new worktree's
-///   path, which Claude Code reads as the hook's answer. A name whose branch
-///   already exists switches to it without `--create`, since Claude Code fires
-///   the hook again when `claude --worktree <name>` reopens a kept worktree
-///   (#4486). A failure exits nonzero with nothing on stdout (#3545).
+/// - `WorktreeCreate` runs `wt switch --create` in the payload's `cwd`, the
+///   directory the session is working in, which a `cd` and `EnterWorktree`
+///   may have moved into another repository since launch (#4979), or in
+///   `CLAUDE_PROJECT_DIR` when that `cwd` is in no repository (#3453). It prints
+///   the new worktree's path, resolved through symlinks, which Claude Code
+///   reads as the hook's answer. A name whose branch already exists switches
+///   to it without `--create`, since Claude Code fires the hook again when
+///   `claude --worktree <name>` reopens a kept worktree (#4486). A failure
+///   exits nonzero with nothing on stdout (#3545).
 /// - `WorktreeRemove` resolves against the worktree path Claude Code hands
 ///   over, never `CLAUDE_PROJECT_DIR`: the `claude agents` view spans
 ///   repositories, so no single project dir is right for every session
@@ -178,27 +262,42 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
     };
 
     match hook {
-        ClaudeHook::UserPromptSubmit {} => set_marker(&project_dir, Some("🤖")),
+        ClaudeHook::UserPromptSubmit {} => {
+            set_marker(&project_dir, Some("🤖"));
+            Ok(())
+        }
         ClaudeHook::Notification {} | ClaudeHook::PreToolUse {} | ClaudeHook::Stop {} => {
-            set_marker(&project_dir, Some("💬"))
+            set_marker(&project_dir, Some("💬"));
+            Ok(())
+        }
+        ClaudeHook::SessionEnd {} => {
+            set_marker(&project_dir, None);
+            Ok(())
         }
         ClaudeHook::SessionStart {} => {
             print_doctor_context(&project_dir);
             Ok(())
         }
-        ClaudeHook::SessionEnd {} => set_marker(&project_dir, None),
         ClaudeHook::PermissionRequest(request) => {
             // A payload `wt` can't resolve, such as a `cwd` in no repository,
             // declines, leaving the dialog.
             if approves_enter_worktree(&request).unwrap_or(false) {
                 return print_allow_decision();
             }
-            set_marker(&project_dir, Some("💬"))
+            set_marker(&project_dir, Some("💬"));
+            Ok(())
         }
-        ClaudeHook::WorktreeCreate { name } => {
+        ClaudeHook::WorktreeCreate { name, cwd } => {
+            // A payload `cwd` in no repository, such as after a shell `cd` out of
+            // it (#3453), or no `cwd` at all, falls back to the launch directory.
+            let dir = if !cwd.as_os_str().is_empty() && Repository::at(&cwd).is_ok() {
+                cwd
+            } else {
+                project_dir
+            };
             // A directory no repository resolves from falls through to
             // `--create`, which reports wt's own error.
-            let exists = Repository::at(&project_dir)
+            let exists = Repository::at(&dir)
                 .and_then(|repo| repo.branch(&name).exists_locally())
                 .unwrap_or(false);
             let mut args = vec!["switch"];
@@ -206,13 +305,17 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
                 args.push("--create");
             }
             args.extend([name.as_str(), "--no-cd", "--format=json"]);
-            let stdout = run_wt(Cmd::new(wt_binary()?).args(args).current_dir(&project_dir))?;
+            let stdout = run_wt(Cmd::new(wt_binary()?).args(args).current_dir(&dir))?;
             let created: serde_json::Value = serde_json::from_slice(&stdout)
                 .context("Failed to parse `wt switch --format=json` output")?;
             let path = created["path"]
                 .as_str()
                 .context("`wt switch --format=json` output has no `path`")?;
-            println!("{path}");
+            // Claude Code refuses an answer that goes through a symlink inside
+            // the project, and a templated `worktree-path` can (#4812).
+            let path = dunce::canonicalize(path)
+                .with_context(|| format!("Failed to resolve worktree path {path}"))?;
+            println!("{}", path.display());
             Ok(())
         }
         ClaudeHook::WorktreeRemove { worktree_path } => {
@@ -279,11 +382,14 @@ fn print_allow_decision() -> anyhow::Result<()> {
     }))
 }
 
-/// Sets or clears the activity marker in the session's launch worktree.
-/// Marker failures never fail a Claude hook.
-fn set_marker(dir: &Path, marker: Option<&str>) -> anyhow::Result<()> {
+/// Sets or clears the activity marker in the given worktree directory.
+/// Returns `true` when `dir` resolved to a Git repository (even if detached),
+/// and `false` otherwise. Marker failures never fail a hook.
+pub(super) fn set_marker(dir: &Path, marker: Option<&str>) -> bool {
+    let Ok(repo) = Repository::at(dir) else {
+        return false;
+    };
     let _ = (|| -> anyhow::Result<()> {
-        let repo = Repository::at(dir)?;
         let Some(branch) = repo.current_worktree().branch()? else {
             return Ok(());
         };
@@ -299,7 +405,7 @@ fn set_marker(dir: &Path, marker: Option<&str>) -> anyhow::Result<()> {
         }
         Ok(())
     })();
-    Ok(())
+    true
 }
 
 /// The running `wt` binary, which the hook runs again for each action.

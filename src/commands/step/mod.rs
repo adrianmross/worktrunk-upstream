@@ -40,6 +40,6 @@ pub(crate) use rebase::{RebaseResult, handle_rebase};
 pub(crate) use relocate::step_relocate;
 pub(crate) use restore::step_restore;
 pub(crate) use squash::{
-    PreApprovedGuidance, SquashResult, handle_squash, step_dry_run_squash, step_show_squash_prompt,
+    SquashResult, handle_squash, step_dry_run_squash, step_show_squash_prompt,
 };
 pub(crate) use tether::step_tether;

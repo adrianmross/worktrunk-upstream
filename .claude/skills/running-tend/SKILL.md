@@ -13,10 +13,23 @@ skills provide the workflow framework; this skill adds worktrunk conventions.
 
 ## Filing issues in other repos
 
-Standing exception granted: file directly in agent-equipped targets (per
-**Filing issues** in the bundled `act-in-other-repos` skill)
-without asking permission here first. The default rule (open an issue here asking
-permission first) still applies when the target shows no agent signals.
+Standing exceptions granted, each filing directly without asking permission
+here first:
+
+- agent-equipped targets (per **Filing issues** in the bundled
+  `act-in-other-repos` skill)
+- any project the weekly digest finds copying Worktrunk's code without its
+  license notice (`references/feedback-digest.md`, "Projects that copy
+  Worktrunk's code")
+
+The default rule (open an issue here asking permission first) applies to every
+other target.
+
+## Winget manifest PRs
+
+`publish-winget` in `.github/workflows/release.yaml` opens each release's manifest PR on `microsoft/winget-pkgs` as the bot, from a branch of the `max-sixty/winget-pkgs` fork. When one of those bot-opened PRs fails validation (a `*-Error` or `Needs-Author-Feedback` label), fix the manifest and push the repair to the PR's branch on that fork without asking here first. Keep to the failing manifest. The manifests use CRLF line endings, so preserve them in the edit.
+
+`winget-releaser` (komac) fills each locale field from this repo where it can and otherwise copies the newest merged manifest's value. It derives `LicenseUrl` only from a root file whose name without extension is `license`, which `LICENSE-MIT` and `LICENSE-APACHE` are not, so that URL is copied forward. A bad copied value repeats every release until a corrected manifest merges upstream. When the cause is in this repo, fix it here too.
 
 ## Codecov Monitoring
 
@@ -102,9 +115,10 @@ Before opening a PR for a CI failure, classify it:
 
 - **Transient infrastructure** (link-check timeouts, apt-get flakes, GitHub
   outages, runner disk issues, codecov upload blips) — do **not** create a
-  PR. The maintainer will rerun CI. Comment on the run or exit silently; a
-  permanent config change for a one-off timeout is churn the maintainer will
-  close.
+  PR. Rerun the failed jobs yourself (**Rerunning failed jobs** in the bundled
+  `monitor-ci` skill) rather than leaving the rerun to the maintainer, and
+  report its result where you post the diagnosis. A permanent config change
+  for a one-off timeout is churn the maintainer will close.
 - **Flaky test** (known-flaky or first-seen PTY/shell test) — try to fix it.
 - **Real regression** — proceed with a fix PR.
 
@@ -130,17 +144,22 @@ If surrounding lines also need updating, note that in your reply.
 
 ## PR Review: Don't Self-Dismiss Over Unrelated Test Flakes
 
-If a clearly-unrelated test fails after you've already approved a PR, leave
-the approval in place and post a comment noting the flake. Do **not** dismiss
-your own approval to "gate" on a rerun.
+If a clearly-unrelated test or infrastructure failure turns a check red after
+you've already approved a PR, leave the approval in place. Do **not** dismiss
+your own approval to "gate" on a rerun — but do start the rerun yourself and
+report its result; a diagnosis that says a rerun should clear the failure is
+the cue to run it, not to hand it to the maintainer.
 
 GitHub blocks both `gh run rerun --failed` and per-job rerun
 (`POST /repos/{owner}/{repo}/actions/jobs/{id}/rerun`) with HTTP 403 while
-*any* job in the same workflow run is still `in_progress`. The non-required
-`benchmarks` job routinely runs 80+ minutes after `test (linux|macos|windows)`
-finish, so dismiss-then-wait-then-rerun cascades into a long session for no
-benefit — the maintainer can rerun the failed job directly once `benchmarks`
-clears, or merge regardless if the failure is clearly a flake.
+*any* job in the same workflow run is still `in_progress`, and
+`tend runtime rerun-failed-jobs` doesn't wait for that. Rerun failed jobs in
+workflow runs that have finished now, and those in a run still going once it
+completes.
+
+Rerun only runs on the PR's current head. The CI workflows' concurrency groups
+are keyed by PR number with `cancel-in-progress`, so rerunning an older head's
+run cancels the current head's run in that workflow.
 
 The codecov-failure dismissal pattern is different and remains correct:
 `AGENTS.md` requires explicit user approval before merging with failing
@@ -197,13 +216,19 @@ Reach for narrower asks only when the diagnostic is overkill:
 
 ### Don't ship fixes you can't verify
 
-When the bug or proposed fix turns on runtime state the bot can't observe from CI — plugin hooks firing inside an agent CLI (Claude Code, Codex, Gemini), shell-integration side effects, interactive prompt rendering, signal forwarding into a TTY — do **not** open a PR premised on the hypothesis. Signals to stop:
+When the bug or proposed fix turns on runtime state the bot can't observe from CI — plugin hooks firing inside an agent CLI (Claude Code, Codex, Antigravity), shell-integration side effects, interactive prompt rendering, signal forwarding into a TTY — do **not** open a PR premised on the hypothesis. Signals to stop:
 
 - The proposed transition fires inside a running agent session the bot can't drive from a test (`PostToolUse`, `Stop`, `Notification`, statusline redraws).
 - The "analysis" in the issue is an LLM-written trace pasted by the reporter, not a verified observation. Treat that as a starting hypothesis, not ground truth — a Claude-written explanation of why X is broken is no more trustworthy than the bot's own first guess.
 - The repro requires an interactive shell or `claude` running in a tmux that the bot can't spin up.
 
 Comment on the issue with what's known, ask the reporter for the concrete symptom they observe ("which marker shows where, when") rather than for a fix to validate, and exit without a PR. The bar for opening a fix PR is *the failure mode is reproducible and the fix is testable*, not *the hypothesis seems plausible*. If you post a fix despite limited testability (rare — usually only when the reporter has confirmed the exact symptom and the code change is obviously correct from inspection), explicitly flag what wasn't verified in the PR body.
+
+### Feedback digest issues
+
+An issue labeled `feedback-digest` is the weekly report, not a bug report. The
+weekly run files each confirmed bug in it as its own issue, so triage posts
+nothing on it.
 
 ### Closing Duplicates
 
@@ -267,32 +292,10 @@ Bump the nightly pins only when the pinned date is more than three months old.
 Cargo refuses a workspace whose `rust-version` exceeds the toolchain, so an
 MSRV bump past a stale pin fails both jobs before they check anything.
 
-`flake.nix` reads the channel from `rust-toolchain.toml`, so no separate bump
-is needed. After updating the toolchain, refresh `flake.lock` so the locked
-`rust-overlay` revision knows about the new version. `tend-setup` installs Nix
-with flakes enabled:
-
-```bash
-# Name the input: a bare `nix flake update` also relocks nixpkgs, an
-# unrelated bump in a toolchain-scoped PR.
-nix flake update rust-overlay
-# Check the bumped channel still evaluates
-nix eval .#devShells.x86_64-linux.default.name
-```
-
-Commit `flake.lock` alongside the other toolchain changes once both commands
-succeed. A failure is reported in the PR, never worked around: leave the file
-alone if the update fails, `git checkout flake.lock` if the eval does, and
-hand-compute an entry in neither case.
-
-**Expect both commands to fail from tend 0.2.5 on, with `cannot create Unix
-domain socket: Address family not supported by protocol`.** `nix` resolves on
-the agent's PATH, but the multi-user client reaches the store by connecting to
-`/nix/var/nix/daemon-socket/socket`, and the sandbox blocks
-`socket(AF_UNIX, …)` outright — still true under 0.2.14's systemd unit. That
-is the reported failure above, not a problem with the bump: say so in the PR,
-leave `flake.lock` untouched, and carry the rest of the toolchain change as
-normal. It clears when max-sixty/tend#1197 gives the action a lever for it.
+`flake.nix` reads the channel from `rust-toolchain.toml`, so the Nix build
+follows this bump. Dependabot keeps `flake.lock` current, including the
+`rust-overlay` revision that has to know the new channel; a lock too old for
+it fails the `nix-flake` job this PR triggers.
 
 After bumping, run the full test suite (`cargo run -- hook pre-merge --yes`)
 and verify `cargo msrv verify` passes.
@@ -327,9 +330,10 @@ Discovery shortcut: a recent green CI run on `main` flags cargo-install drift di
 ## Weekly Maintenance: Statusline Cache-Check
 
 Detect new in-process cache-miss duplicates introduced by recent changes by
-profiling a real `wt list statusline --format=claude-code` trace. The render
-runs on every Claude Code prompt redraw, so duplicate git subprocesses there
-compound into measurable fseventsd / IPC load.
+profiling a real `wt list statusline --format=claude-code` trace. Asynchronous
+statuslines such as Claude Code and tmux run the render repeatedly through a
+session, so duplicate git subprocesses there compound into measurable
+fseventsd / IPC load.
 
 ```bash
 # Run from any worktree of this repo. `jq -n` builds the stdin JSON so the
@@ -374,26 +378,84 @@ Check the latest IDs at <https://docs.anthropic.com/en/docs/about-claude/models>
 
 **On drift, open a PR — don't file an issue.** The source of truth is `after_long_help` in `src/cli/mod.rs`; edit it and let `cargo test --test integration test_docs_are_in_sync` regenerate the mirrors under `docs/src/content/docs/` and `skills/worktrunk/reference/`. The "smallest current variant" call is a judgment — pick the one the vendor's models page currently positions as fastest/smallest, and explain the choice in the PR body. Verifying the new model name with an installed CLI (`codex -m <name>`, etc.) isn't possible in this CI sandbox; the PR is the right output anyway, and the maintainer tests on merge.
 
-## Weekly Maintenance: Agent App Integration Surfaces
+## Weekly Maintenance: Projects Worktrunk Integrates With
 
-Worktrunk ships a plugin for each agent CLI it integrates with, and those CLIs
-change their integration surfaces without notice. Each week, scan the upstream
-changelogs and flag changes that affect what Worktrunk consumes or produces.
+Other projects change on their own schedules. Agent CLIs change the surfaces
+Worktrunk's plugins hook into, and packagers and module authors carry copies of
+Worktrunk that fall behind it. Each week, check both tables below.
+
+For each change that needs action, search this repo's open issues for it, then
+file one issue or add to the one already open. Link the upstream entry or the
+downstream file, and say what should change and in which repository. A fix in
+another repository needs the maintainer's go-ahead under **Filing issues in
+other repos**, and the issue here asks for it. Don't open a PR speculatively.
+If nothing changed, say so and move on. A source that errors or returns
+nothing leaves its row unchecked, so name it rather than report no change.
+
+### Agent CLIs
+
+Keep Worktrunk making full use of each agent CLI. A release that adds something
+Worktrunk could use, to do more or to do what it already does more simply,
+needs action as much as one that breaks something Worktrunk relies on.
+
+Read what each source published in the last week. For a GitHub repository,
+list its releases with `gh release list -R <repo> -L 50` and read each new
+one's notes with `gh release view`.
 
 | App | Source to check | Integration surface |
 |-----|-----------------|---------------------|
 | Claude Code | `gh api repos/anthropics/claude-code/contents/CHANGELOG.md -H 'Accept: application/vnd.github.raw'`, plus `curl -sL https://code.claude.com/docs/en/statusline.md` for the statusline JSON schema | statusline stdin JSON, `WorktreeCreate`/`WorktreeRemove` hooks, plugin marketplace, `/wt-switch-create` |
-| Codex | `gh release list -R openai/codex -L 10` | plugin marketplace |
-| Gemini CLI | `gh release list -R google-gemini/gemini-cli -L 10` | native extension loading |
-| OpenCode | `gh release list -R sst/opencode -L 10` | plugins API in `~/.config/opencode/plugins/` |
+| Codex | `openai/codex` | plugin marketplace |
+| Antigravity | `curl -sL https://antigravity.google/docs/changelog.md` and `curl -sL https://antigravity.google/docs/hooks.md` | plugin layout (`plugins/worktrunk/.antigravity-plugin/plugin.json`, `hooks.json`), lifecycle hooks (`SessionEnd`, worktree hooks), `agy plugin install` |
+| OpenCode | `anomalyco/opencode` | plugins API in `~/.config/opencode/plugins/` |
+| Pi | `earendil-works/pi` | the extension events `dev/pi-extension.ts` uses, loaded from `~/.pi/agent/extensions/` |
+| oh-my-pi | `can1357/oh-my-pi` | the hook events `dev/omp-hook.ts` uses, loaded from `~/.omp/agent/hooks/pre/` by its extension runner |
 
 What to flag:
 
 - **New statusline JSON fields** — `src/commands/statusline.rs` parses `workspace.current_dir`, `model.display_name`, `context_window.used_percentage`, and `rate_limits.{five_hour,seven_day}.{used_percentage,resets_at}`. A newly added field (session cost, PR review state) may be worth surfacing in `wt list statusline`.
 - **Renamed or removed hook events** — `WorktreeCreate`/`WorktreeRemove` route agent worktree creation through `wt`; a renamed event silently disables isolation rather than erroring.
-- **Changed plugin install mechanisms** — `wt config plugins {claude,codex,opencode} install` and the Gemini extension manifest break if the marketplace or plugins-directory contract changes.
+- **Changed plugin install mechanisms** — `wt config plugins <app> install` breaks if the marketplace, plugins directory, or hook API changes.
 
-Don't open a PR speculatively. File one issue per relevant change, linking the upstream entry and noting what Worktrunk would need to do. If nothing changed, say so and move on.
+### Projects that carry Worktrunk
+
+| Project | Source to check | What it carries |
+|---------|-----------------|-----------------|
+| Distribution packages | Repology, below | a release |
+| conda-forge | `curl -sSf https://api.anaconda.org/package/conda-forge/worktrunk` (`latest_version`); Repology doesn't list it | a release |
+| home-manager | `modules/programs/worktrunk.nix` in `nix-community/home-manager` | the shell init lines, its own Claude Code hook for each event in `plugins/worktrunk/hooks/hooks.json`, the skills path inside the package |
+| nixpkgs | `pkgs/by-name/wo/worktrunk/package.nix` in `NixOS/nixpkgs` | the `skills/` directories it installs by name, the shell completions command |
+| aqua registry | `pkgs/max-sixty/worktrunk/registry.yaml` in `aquaproj/aqua-registry`, which `mise`'s `aqua:` backend also reads | the release asset names, and the cosign certificate identity each release's `packslip.sigstore.json` is verified against |
+
+Repology reports each distribution's version and whether it is outdated:
+
+```bash
+curl -sSf -A 'worktrunk-weekly (https://github.com/max-sixty/worktrunk)' \
+  https://repology.org/api/v1/project/worktrunk |
+  jq -er '.[] | "\(.repo) \(.version) \(.status)"'
+```
+
+What to flag:
+
+- **A package behind Worktrunk's releases for longer than its usual lag.** Find
+  its pending update, usually a bot's version-bump PR in the package's
+  repository, and say why it stalled. Stable channels that freeze versions,
+  such as NixOS stable and Manjaro stable, lag by design.
+- **A copy that no longer matches Worktrunk.** Compare the downstream file with
+  `main`: each hook event and the command it runs, each skill directory, each
+  init line. Either side's commits can open a difference. Flag one that gives
+  the copy's users different behavior from Worktrunk's own integration.
+- **A downstream change that breaks this repo's packaging**, such as
+  home-manager declaring an option that `homeModules.default` in `flake.nix`
+  also declares.
+
+When a project that carries Worktrunk is missing from the table, such as a new
+module the feedback digest turns up, add it in a PR.
+
+## Weekly Maintenance: Feedback Digest
+
+Open an issue with a digest of public feedback on Worktrunk since the previous
+one, following `references/feedback-digest.md`.
 
 ## README Date Check
 

@@ -217,8 +217,9 @@ pub struct JsonHead {
     /// Full commit SHA.
     pub sha: String,
 
-    /// Abbreviated per `core.abbrev`, auto-extended for ambiguous prefixes.
-    pub short_sha: String,
+    /// Abbreviated per `core.abbrev`, auto-extended for ambiguous prefixes;
+    /// null when not determined (the commit object can't be read).
+    pub short_sha: Option<String>,
 
     /// Commit subject (first line); null when not loaded (e.g. prunable
     /// worktrees).
@@ -236,7 +237,11 @@ pub struct JsonWorktreeV2 {
     /// Filesystem path.
     pub path: PathBuf,
 
-    /// This is the main worktree.
+    /// Later of HEAD committer time and changed-file mtimes, RFC 3339 UTC; null when unresolved.
+    #[serde(skip_serializing_if = "Tri::is_absent")]
+    pub modified_at: Tri<String>,
+
+    /// This is the primary worktree.
     pub main: bool,
 
     /// This is the worktree the command ran from.
@@ -333,7 +338,7 @@ pub struct JsonDefaultBranch {
     /// Commits behind; null while unresolved (and for orphans).
     pub behind: Option<usize>,
 
-    /// Lines added/deleted vs the default branch; null while unresolved.
+    /// Lines merging into the default branch would add/delete; null while unresolved.
     pub diff: Option<JsonDiff>,
 
     /// No merge-base with the default branch; null while unresolved.
@@ -615,7 +620,7 @@ impl JsonItemV2 {
             (!item.head().is_empty() && item.head() != worktrunk::git::NULL_OID).then(|| {
                 JsonHead {
                     sha: item.head().to_string(),
-                    short_sha: item.short_sha.clone(),
+                    short_sha: (!item.short_sha.is_empty()).then(|| item.short_sha.clone()),
                     subject: item.commit.as_ref().map(|c| c.commit_message.clone()),
                     committed_at: item
                         .commit
@@ -627,6 +632,7 @@ impl JsonItemV2 {
         let worktree = worktree_data.map(|data| {
             json_worktree(
                 data,
+                item.commit.as_ref().map(|c| c.timestamp),
                 item.worktree_path()
                     .expect("typed worktree rows always carry a worktree path"),
             )
@@ -730,7 +736,11 @@ impl JsonItemV2 {
     }
 }
 
-fn json_worktree(data: &WorktreeData, path: &std::path::Path) -> JsonWorktreeV2 {
+fn json_worktree(
+    data: &WorktreeData,
+    committed_at: Option<i64>,
+    path: &std::path::Path,
+) -> JsonWorktreeV2 {
     // Empty lock/prune reasons (git records the state without a message)
     // become `reason: null`.
     let reason = |r: &Option<String>| {
@@ -757,6 +767,7 @@ fn json_worktree(data: &WorktreeData, path: &std::path::Path) -> JsonWorktreeV2 
 
     JsonWorktreeV2 {
         path: path.to_path_buf(),
+        modified_at: modified_at(data.newest_file_mtime, committed_at),
         main: data.is_main,
         current: data.is_current,
         previous: data.is_previous,
@@ -767,6 +778,18 @@ fn json_worktree(data: &WorktreeData, path: &std::path::Path) -> JsonWorktreeV2 
         duplicate_branch: data.duplicate_branch,
         operation,
         changes,
+    }
+}
+
+fn modified_at(newest_file_mtime: Option<Option<i64>>, committed_at: Option<i64>) -> Tri<String> {
+    match newest_file_mtime {
+        None => Tri::Unknown,
+        Some(mtime) => committed_at
+            .into_iter()
+            .chain(mtime)
+            .max()
+            .and_then(worktrunk::utils::format_timestamp_iso8601_opt)
+            .map_or(Tri::Unknown, Tri::Known),
     }
 }
 
@@ -963,6 +986,20 @@ mod tests {
             comment_count: None,
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn modified_at_requires_status_and_selects_latest() {
+        let known = |t| Tri::Known(worktrunk::utils::format_timestamp_iso8601_opt(t).unwrap());
+        assert_eq!(modified_at(None, Some(20)), Tri::Unknown);
+        assert_eq!(modified_at(Some(None), None), Tri::Unknown);
+        assert_eq!(modified_at(Some(None), Some(20)), known(20));
+        assert_eq!(modified_at(Some(Some(10)), Some(20)), known(20));
+        assert_eq!(modified_at(Some(Some(30)), Some(20)), known(30));
+        assert_eq!(
+            serde_json::to_value(modified_at(None, Some(20))).unwrap(),
+            serde_json::Value::Null
+        );
     }
 
     #[test]
@@ -1613,6 +1650,7 @@ mod tests {
                     url: "https://github.com/org/repo".to_string(),
                     provider: worktrunk::git::GitRepoProvider::GitHub,
                     host: "github.com".to_string(),
+                    api_host: Some("api.github.com".to_string()),
                     owner: "org".to_string(),
                     name: "repo".to_string(),
                     project: None,

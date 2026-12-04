@@ -399,6 +399,22 @@ commands no longer in the project config (edited or removed since approval)."#
 // precedence.
 #[derive(Subcommand)]
 pub enum ConfigPluginsCommand {
+    /// Antigravity plugin
+    #[command(
+        after_long_help = r#"Installs a configuration skill — documentation Antigravity can read to help set up LLM commits, project hooks, and worktree paths — and activity-marker hooks that show 🤖/💬 in `wt list` across Antigravity App, CLI, and IDE.
+
+## Examples
+
+```console
+$ wt config plugins antigravity install
+$ wt config plugins antigravity uninstall
+```"#
+    )]
+    Antigravity {
+        #[command(subcommand)]
+        action: ConfigPluginsAntigravityCommand,
+    },
+
     /// Claude Code plugin
     #[command(after_long_help = r#"## Examples
 
@@ -514,20 +530,51 @@ replaces the agent directory."#
     },
 }
 
+// Ordering: action + inverse adjacent (install, uninstall).
+#[derive(Subcommand)]
+pub enum ConfigPluginsAntigravityCommand {
+    /// Install the Worktrunk plugin
+    #[command(
+        after_long_help = r#"Installs the Worktrunk plugin into Antigravity (shared across Antigravity App, CLI, and IDE). Equivalent to:
+
+```console
+$ agy plugin install https://github.com/max-sixty/worktrunk
+```
+
+Requires `agy` CLI. Skips gracefully if already installed."#
+    )]
+    Install,
+
+    /// Remove the Worktrunk plugin
+    #[command(
+        after_long_help = r#"Uninstalls the Worktrunk plugin from Antigravity. Equivalent to:
+
+```console
+$ agy plugin uninstall worktrunk
+```
+
+Requires `agy` CLI. Succeeds if the plugin is already absent."#
+    )]
+    Uninstall,
+
+    /// Internal: the plugin's hook command, reading Antigravity's hook payload from stdin
+    #[command(hide = true)]
+    Hook,
+}
+
 // Ordering: action + inverse adjacent (install, uninstall), then related
 // extras.
 #[derive(Subcommand)]
 pub enum ConfigPluginsClaudeCommand {
     /// Install the Worktrunk plugin
     #[command(
-        after_long_help = r#"Adds the Worktrunk plugin from the marketplace and installs it. Equivalent to:
+        after_long_help = r#"Installs the Worktrunk plugin, adding its marketplace first if Claude Code doesn't have it yet. Equivalent to:
 
 ```console
-$ claude plugin marketplace add max-sixty/worktrunk
-$ claude plugin install worktrunk@worktrunk
+$ claude plugin install worktrunk --marketplace max-sixty/worktrunk
 ```
 
-Requires `claude` CLI. Skips gracefully if already installed."#
+Requires `claude` CLI 2.1.292 or later. Skips gracefully if already installed."#
     )]
     Install,
 
@@ -858,6 +905,7 @@ $ wt config alias dry-run deploy -- --env=staging
 
 ## Supported tools
 
+- **antigravity** — Antigravity plugin (activity tracking + Worktrunk configuration skill)
 - **claude** — Claude Code plugin (activity tracking + statusline)
 - **codex** — Codex plugin (activity tracking + Worktrunk configuration skill)
 - **omp** — oh-my-pi hook (activity tracking)
@@ -867,6 +915,7 @@ $ wt config alias dry-run deploy -- --env=staging
 ## Examples
 
 ```console
+$ wt config plugins antigravity install
 $ wt config plugins claude install
 $ wt config plugins codex install
 $ wt config plugins omp install
@@ -960,6 +1009,7 @@ pub enum StateCommand {
 - **CI status**: Cached forge CI status per branch (30-60s TTL)
 - **Summaries**: Cached LLM-generated branch summaries (shown in `wt list --full` and `wt switch` preview)
 - **Git commands cache**: Cached merge-tree, ancestry, diff-stat, and `wt switch` preview results
+- **Status explanations**: Symbols explained in the current `wt list` footer rotation
 - **Hints**: One-time hints that have been shown
 - **Log files**: Operation and debug logs
 - **Trash**: Staged worktree directories awaiting background deletion
@@ -980,7 +1030,7 @@ CI cache entries show status, age, and the commit SHA they were fetched for."#)]
 - Previous branch
 - All branch markers
 - All variables
-- All caches (CI status, summaries, git commands)
+- All caches (CI status, summaries, git commands, status explanations)
 - All hints
 - All log files
 - Stale trash from worktree removal (`.git/wt/trash/`)
@@ -989,7 +1039,7 @@ Prompts for confirmation before clearing, since this removes hand-authored
 markers and vars. Pass `--yes` to skip the prompt.
 
 To drop only the regenerable caches (CI status, summaries, git commands,
-hints, previous branch), run `wt config state cache clear` — it needs no
+status explanations, hints, previous branch), run `wt config state cache clear` — it needs no
 confirmation and leaves markers, vars, and the default-branch override
 untouched."#)]
     Clear,
@@ -1003,6 +1053,7 @@ untouched."#)]
 - **CI status** — forge CI per branch (30–60s TTL), shown in [`wt list`](/list/#ci-status)
 - **Summaries** — LLM-generated branch summaries (`wt list --full`, `wt switch` preview)
 - **Git commands** — cached merge-tree, ancestry, diff-stat, and `wt switch` preview results
+- **Status explanations** — explanations shown in the current `wt list` footer rotation
 - **Hints** — one-time hints already shown in this repo
 - **Previous branch** — the `wt switch -` target, re-recorded on the next switch
 
@@ -1077,7 +1128,7 @@ Enables `wt switch -` to return to the previous worktree, similar to `cd -` or `
 
 ## How it works
 
-Updated automatically on every `wt switch`. Stored in git config as `worktrunk.history`, with the worktree's path in `worktrunk.history-path`.
+Updated automatically on every `wt switch`. Stored with the worktree's path in `.git/wt/switch-history.json`.
 
 Without a subcommand, runs `get`. Use `set` to override or `clear` to reset."#
     )]
@@ -1137,7 +1188,7 @@ All logs are stored in `.git/wt/logs/` (in the main worktree's git directory). A
 
 ## Structured output
 
-`wt config state logs --format=json` emits three arrays — `command_log`, `hook_output`, `diagnostic`. Each entry carries a `file` (relative), `path` (absolute), `size`, and `modified_at` (unix seconds). Hook-output entries additionally expose `branch`, `source` (`user` / `project` / `internal`), `hook_type` (the `post-*` kind, or `null` for internal ops), and `name`. `branch` is the branch name, or `null` when no local branch writes to that log directory (e.g. the branch was deleted). `name` is the hook name as it appears in the log path, which differs from the configured name only when that contains characters unsafe in a filename. Filter with `jq` to pick out a specific entry.
+`wt config state logs --format=json` emits three arrays — `command_log`, `hook_output`, `diagnostic`. Each entry carries a `file` (relative), `path` (absolute), `size`, and `modified_at` (unix seconds). Hook-output entries additionally expose `branch`, `head`, `source` (`user` / `project` / `internal`), `hook_type` (the `post-*` kind, or `null` for internal ops), and `name`. `branch` is the branch name, or `null` when no local branch writes to that log directory (e.g. the branch was deleted). `head` is the full starting commit OID, including for detached HEAD and worktree removal. Logs with no recorded OID, including logs from older Worktrunk versions, have `head: null`. `name` is the hook name as it appears in the log path, which differs from the configured name only when that contains characters unsafe in a filename. Filter with `jq` to pick out a specific entry.
 
 ## Examples
 
@@ -1313,7 +1364,7 @@ dev = "npm start -- --port {{ vars.config.port }}"
 
 ## Storage format
 
-Stored in git config as `worktrunk.state.<branch>.vars.<key>`. Keys may contain only letters, digits, and hyphens."#
+Stored in git config as `worktrunk.state.<branch>.vars.<key>`. Keys start with a lowercase letter and contain only lowercase letters, digits, and hyphens."#
     )]
     Vars {
         #[command(subcommand)]

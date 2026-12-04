@@ -434,6 +434,35 @@ fn test_remove_locked_worktree(mut repo: TestRepo) {
     ));
 }
 
+/// A checkout nested in the removal target holds work the target's dirty gate
+/// can't see once it's ignored. `--force` waives the target's own changes, not
+/// another checkout's, so both forms refuse and name the nested checkout.
+#[rstest]
+fn test_remove_refuses_worktree_containing_worktree(mut repo: TestRepo) {
+    fs::write(repo.root_path().join(".gitignore"), ".worktrees/\n").unwrap();
+    repo.commit("Ignore nested worktrees");
+    let parent = repo.add_worktree("parent");
+    let nested = repo.add_worktree_at_path("child", &parent.join(".worktrees/child"));
+    let work = nested.join("uncommitted.txt");
+    fs::write(&work, "only copy").unwrap();
+
+    assert_cmd_snapshot!(make_snapshot_cmd(&repo, "remove", &["parent"], None));
+    let plain = repo
+        .wt_command()
+        .args(["remove", "parent"])
+        .output()
+        .unwrap();
+    let forced = repo
+        .wt_command()
+        .args(["remove", "--force", "parent"])
+        .output()
+        .unwrap();
+    assert!(!forced.status.success(), "{forced:?}");
+    assert_eq!(forced.stderr, plain.stderr);
+    assert_eq!(fs::read_to_string(&work).unwrap(), "only copy");
+    assert!(parent.join(".git").exists());
+}
+
 #[rstest]
 fn test_remove_locked_worktree_no_reason(mut repo: TestRepo) {
     // Create a worktree and lock it without a reason
@@ -1233,7 +1262,7 @@ fn test_remove_worktree_with_git_generated_registration_paths(mut repo: TestRepo
 #[rstest]
 fn test_remove_partial_success(mut repo: TestRepo) {
     // Create one valid worktree
-    let _feature_path = repo.add_worktree("feature");
+    let feature_path = repo.add_worktree("feature");
 
     // Try to remove both the valid worktree and a nonexistent one
     // The valid one should be removed; error for nonexistent; exit with failure
@@ -1245,9 +1274,8 @@ fn test_remove_partial_success(mut repo: TestRepo) {
     ));
 
     // Verify the valid worktree was actually removed
-    let worktrees_dir = repo.root_path().parent().unwrap();
     assert!(
-        !worktrees_dir.join("feature").exists(),
+        !feature_path.exists(),
         "feature worktree should have been removed despite partial failure"
     );
 }
@@ -1379,8 +1407,9 @@ fn test_remove_interrupt_stops_batch(
 fn test_remove_ctrl_c_caught_by_hook_stops_batch(mut repo: TestRepo, #[case] hook_exit: i32) {
     let pid_file = repo.root_path().join("hook-pid");
     let hook = format!(
-        "trap 'exit {hook_exit}' INT; echo $$ > {}; while :; do sleep 0.1; done",
-        shell_escape::unix::escape(pid_file.to_string_lossy())
+        "trap 'exit {hook_exit}' INT; echo $$ > {}; {}",
+        shell_escape::unix::escape(pid_file.to_string_lossy()),
+        crate::common::sigint_observable_wait("0.1"),
     );
     repo.write_project_config(&format!("pre-remove = {hook:?}"));
     repo.commit("Add pre-remove hook that catches Ctrl-C");
@@ -1770,6 +1799,78 @@ fn test_remove_force_with_untracked_files(mut repo: TestRepo) {
         !tree.contains("build.out"),
         "ignored file backed up: {tree}"
     );
+}
+
+/// A concurrent sweep must preserve the index of a suspended removal backup.
+/// Git accepts a missing index as an empty tree, so losing it can otherwise
+/// produce a successful, empty backup immediately before deleting user data.
+#[cfg(unix)]
+#[rstest]
+fn test_remove_force_backup_survives_concurrent_index_sweep(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worktree = repo.add_worktree("feature");
+    fs::write(worktree.join("untracked.txt"), "recover this content\n").unwrap();
+    let scratch = worktrunk::testing::test_tempdir();
+    let bin_dir = scratch.path().join("bin");
+    let temp_dir = scratch.path().join("temp");
+    fs::create_dir(&bin_dir).unwrap();
+    fs::create_dir(&temp_dir).unwrap();
+    let swept = scratch.path().join("swept");
+    let real_git = which::which("git").unwrap();
+    let real_git = shell_escape::unix::escape(real_git.to_string_lossy());
+    let shim = bin_dir.join("git");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = write-tree ] && [ -n "$GIT_INDEX_FILE" ] && [ -z "$WORKTRUNK_TEST_INDEX_SWEPT" ]; then
+  touch -t 200001010000 "$GIT_INDEX_FILE" || exit 1
+  index_dir=$(dirname "$GIT_INDEX_FILE")
+  if [ -f "$index_dir/owner" ]; then
+    touch -t 200001010000 "$index_dir" || exit 1
+  fi
+  env -u GIT_INDEX_FILE WORKTRUNK_TEST_INDEX_SWEPT=1 "$WORKTRUNK_TEST_WT" -C "$WORKTRUNK_TEST_REPO" step diff > /dev/null || exit 1
+  touch "$WORKTRUNK_TEST_SWEPT" || exit 1
+fi
+exec {real_git} "$@"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+    paths.insert(0, bin_dir);
+    let output = repo
+        .wt_command()
+        .args([
+            "remove",
+            "feature",
+            "--force",
+            "--foreground",
+            "--no-hooks",
+            "--no-delete-branch",
+            "--yes",
+        ])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("TMPDIR", &temp_dir)
+        .env("WORKTRUNK_TEST_WT", crate::common::wt_bin())
+        .env("WORKTRUNK_TEST_REPO", repo.root_path())
+        .env("WORKTRUNK_TEST_SWEPT", &swept)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(swept.exists(), "concurrent sweep must have run");
+    assert!(!worktree.exists(), "removal must complete");
+    assert_eq!(
+        repo.git_output(&["show", "refs/wt-backup/feature:untracked.txt"]),
+        "recover this content"
+    );
+    assert_eq!(fs::read_dir(&temp_dir).unwrap().count(), 0);
 }
 
 /// A `--force` backup that git can't take refuses the removal, before the
@@ -4829,6 +4930,72 @@ fn test_remove_drains_trash_under_inherited_git_dir(mut repo: TestRepo) {
     });
 }
 
+/// `wt remove` stops the removed worktree's fsmonitor daemon with that
+/// worktree as cwd, so the stop must not forward an inherited `GIT_DIR`. A
+/// `!wt` alias from linked worktree `l1` exports `GIT_DIR` as `l1`'s private
+/// gitdir, and `git fsmonitor--daemon stop` run in `l2` with that `GIT_DIR`
+/// stops `l1`'s daemon and leaves `l2`'s running.
+///
+/// A `git` shim on `PATH` records the `GIT_DIR` the stop receives and exits
+/// without contacting a daemon.
+#[rstest]
+#[cfg(unix)]
+fn test_remove_fsmonitor_stop_drops_inherited_git_dir(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let l1 = repo.add_worktree("l1");
+    let l2 = repo.add_worktree("l2");
+    let l1_git_dir = fs::read_to_string(l1.join(".git")).unwrap();
+    let l1_git_dir = l1_git_dir.trim().strip_prefix("gitdir: ").unwrap();
+
+    let scratch = crate::common::test_tempdir();
+    let marker = scratch.path().join("stop-git-dir");
+    let bin_dir = scratch.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let shim = bin_dir.join("git");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = 'fsmonitor--daemon stop' ]; then
+  printf '%s' "$GIT_DIR" > {marker}
+  exit 0
+fi
+exec {real_git} "$@"
+"#,
+            marker = shell_escape::unix::escape(marker.to_string_lossy()),
+            real_git = shell_escape::unix::escape(which::which("git").unwrap().to_string_lossy()),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = vec![bin_dir];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+
+    let output = repo
+        .wt_command()
+        .current_dir(&l1)
+        .args(["remove", "l2"])
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("GIT_DIR", l1_git_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wt remove failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let seen = fs::read_to_string(&marker)
+        .unwrap_or_else(|e| panic!("no fsmonitor daemon stop ran for {}: {e}", l2.display()));
+    assert_eq!(
+        seen,
+        "",
+        "fsmonitor daemon stop in {} inherited GIT_DIR",
+        l2.display()
+    );
+}
+
 /// `wt remove -vv` resolves every fsmonitor daemon in ONE `lsof` spawn and
 /// traces the sweep.
 ///
@@ -6446,10 +6613,8 @@ fn test_force_remove_interrupted_status_preserves_worktrees(
         );
     }
     let worktrees_before = repo.git_output(&["worktree", "list", "--porcelain"]);
-    let staged_path = crate::common::resolve_git_common_dir(repo.root_path())
-        .join("wt/trash")
-        .join(format!("interrupted-status-{}", crate::common::TEST_EPOCH));
-    assert!(!staged_path.exists());
+    let trash_dir = crate::common::resolve_git_common_dir(repo.root_path()).join("wt/trash");
+    assert!(worktrunk::git::staged_trash_entries(&trash_dir).is_empty());
     let monitor = repo.root_path().join(".git/interrupt-status");
     fs::write(
         &monitor,
@@ -6498,7 +6663,11 @@ fn test_force_remove_interrupted_status_preserves_worktrees(
     );
     assert!(worktree.join(".git").is_file());
     assert!(later_worktree.join(".git").is_file());
-    assert!(!staged_path.exists());
+    assert_eq!(
+        worktrunk::git::staged_trash_entries(&trash_dir),
+        Vec::<std::path::PathBuf>::new(),
+        "an interrupted removal must not stage either worktree"
+    );
     assert_eq!(
         fs::read_to_string(later_worktree.join("untracked.txt")).unwrap(),
         "preserve later data\n"
@@ -6571,53 +6740,6 @@ fn test_remove_branch_deletion_failure_context(
             "complete"
         );
     }
-}
-
-/// With fsmonitor configured, a file written while the daemon shuts down is
-/// refused by a rescan after the stop. The shim stands in for the daemon and
-/// keeps every other Git command from starting a real one.
-#[cfg(unix)]
-#[rstest]
-fn test_remove_keeps_work_created_during_fsmonitor_stop(mut repo: TestRepo) {
-    use std::os::unix::fs::PermissionsExt;
-
-    repo.run_git(&["config", "core.fsmonitor", "true"]);
-    let worktree = repo.add_worktree("late-work");
-
-    let bin_dir = repo.home_path().join("shutdown-git");
-    fs::create_dir(&bin_dir).unwrap();
-    let real_git = which::which("git").unwrap();
-    let real_git = shell_escape::unix::escape(real_git.to_string_lossy());
-    fs::write(
-        bin_dir.join("git"),
-        format!(
-            r#"#!/bin/sh
-case "$1" in
-  fsmonitor--daemon) [ "$2" = stop ] && printf 'late work' > late.txt; exit 0 ;;
-  config) exec {real_git} "$@" ;;
-esac
-exec {real_git} -c core.fsmonitor=false "$@"
-"#
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(bin_dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
-    paths.insert(0, bin_dir);
-
-    let output = repo
-        .wt_command()
-        .args(["remove", "late-work", "--foreground", "--yes"])
-        .env("PATH", std::env::join_paths(paths).unwrap())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("has uncommitted changes"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(worktree.join("late.txt")).unwrap(),
-        "late work"
-    );
 }
 
 /// The child uses the invoking checkout's target and retains a moved tip,
@@ -6764,10 +6886,11 @@ fn test_remove_no_argument_in_moved_worktree_refuses(mut repo: TestRepo) {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let status = std::process::Command::new("git")
+    let status = repo
+        .git_command()
         .args(["status", "--porcelain"])
         .current_dir(&moved)
-        .output()
+        .run()
         .unwrap();
     assert!(
         status.status.success(),

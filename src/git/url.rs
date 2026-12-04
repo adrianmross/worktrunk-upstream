@@ -22,6 +22,9 @@ pub struct GitRepoInfo {
     pub provider: GitRepoProvider,
     /// Web host for the repository URL.
     pub host: String,
+    /// Configured API hostname for the local repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_host: Option<String>,
     /// Repository owner, organization, or namespace path.
     pub owner: String,
     /// Repository name.
@@ -156,8 +159,8 @@ pub(crate) fn authority_host(authority: &str) -> Option<&str> {
 
 /// Normalize a parsed host for display and identity, bracketing IPv6 literals.
 ///
-/// `gix-url` strips the brackets from SSH and SCP hosts but keeps them on
-/// HTTP(S) and git hosts. Bracketing every IPv6 literal gives one spelling per
+/// `gix-url`'s `host_argument_safe` strips the enclosing brackets from IPv6
+/// hosts of every scheme. Bracketing every IPv6 literal gives one spelling per
 /// address, and keeps the `:` inside an address from reading as a port
 /// separator in the `host[:port]/owner/repo` identifier. A host containing a
 /// `:` that is not an IPv6 address (e.g. the SCP `[host:port]:path` form) is
@@ -432,6 +435,7 @@ impl GitRemoteUrl {
                     ),
                     provider,
                     host,
+                    api_host: None,
                     owner: organization,
                     name: self.repo.clone(),
                     project: Some(project),
@@ -446,6 +450,7 @@ impl GitRemoteUrl {
                     url: self.web_url()?,
                     provider: GitRepoProvider::Unknown,
                     host: self.host.clone(),
+                    api_host: None,
                     owner: self.owner.clone(),
                     name: self.repo.clone(),
                     project: None,
@@ -458,6 +463,7 @@ impl GitRemoteUrl {
             url: self.web_url()?,
             provider,
             host: self.host.clone(),
+            api_host: None,
             owner: self.owner.clone(),
             name: self.repo.clone(),
             project: None,

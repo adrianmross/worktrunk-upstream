@@ -77,9 +77,12 @@ pub(super) fn ansi_to_line(s: &str) -> Line<'static> {
 /// background — the gray vanishes exactly when the row is highlighted. A
 /// span-level foreground overrides the line-level `current`, so re-anchoring the
 /// faint text to an explicit muted gray makes the de-emphasis read through the
-/// selection. Gray 245 ≈ the perceived faint-gray off-cursor, so the row's look
-/// is continuous as the cursor lands on it. See [`anchor_faint_under_selection`].
-const SELECTED_FAINT_FG: Color = Color::Indexed(245);
+/// selection. Gray 240 (`#585858`) gives about 4.2:1 contrast on the 251 bar
+/// (`#c6c6c6`) while still reading lighter than the row's 237 text; the earlier
+/// 245 matched the off-cursor faint gray but fell to about 2:1, which was hard to
+/// read on dark themes, where the bright bar stands out (#1264). See
+/// [`anchor_faint_under_selection`].
+const SELECTED_FAINT_FG: Color = Color::Indexed(240);
 
 /// Re-anchor a row's faint (`DIM`) spans to an explicit gray when it is the
 /// selected row, so the de-emphasis survives skim's selection highlight.
@@ -150,8 +153,38 @@ impl std::fmt::Display for PickerRowId {
     }
 }
 
-/// Cache key for pre-computed previews: `(canonical row identity, mode)`.
-pub(super) type PreviewCacheKey = (PickerRowId, PreviewMode);
+/// Cache key for pre-computed previews: `(canonical row identity, mode, text
+/// width)`. Build one with [`preview_cache_key`], which decides whether the
+/// width belongs in it.
+pub(super) type PreviewCacheKey = (PickerRowId, PreviewMode, Option<usize>);
+
+/// The cache key for `row`'s `mode` pane at text width `width`.
+///
+/// A pane laid out to the width and recomputable on demand keys on it, so a
+/// terminal resize misses and re-renders at the new width instead of showing
+/// the startup layout. Two kinds of content key with `None` instead: a Summary,
+/// stored raw and wrapped at display time, and the forge-fetched panes (any
+/// row's Comments, a `--prs` row's Log), fetched once per session, which keep
+/// their startup wrapping rather than fall back to a loading placeholder with
+/// nothing to refill it.
+pub(super) fn preview_cache_key(
+    row: PickerRowId,
+    mode: PreviewMode,
+    width: usize,
+) -> PreviewCacheKey {
+    let width = match (&row, mode) {
+        (_, PreviewMode::Summary | PreviewMode::Comments)
+        | (PickerRowId::ChangeRequest(_), PreviewMode::Log) => None,
+        _ => Some(width),
+    };
+    (row, mode, width)
+}
+
+/// Drop `row`'s `mode` entries at every width — the invalidation for a pane
+/// whose inputs changed, whatever width it was last rendered at.
+pub(super) fn evict_preview(cache: &PreviewCache, row: &PickerRowId, mode: PreviewMode) {
+    cache.retain(|(r, m, _), _| !(r == row && *m == mode));
+}
 
 /// Cache for pre-computed previews, keyed by [`PreviewCacheKey`].
 /// Shared across all PickerRows for background pre-computation. This is the
@@ -394,14 +427,6 @@ enum WorktreeDiffState {
     Unknown,
 }
 
-/// Wrapper to implement SkimItem for ListItem.
-///
-/// Progressive updates live inside `rendered` — the picker handler rewrites
-/// the ANSI-colored display string in place as task results arrive. skim 4.x
-/// renders on demand, so the handler pokes an `Event::Render` after each
-/// mutation (see `progressive_handler`); skim then re-reads `display()` and the
-/// new value surfaces — no re-send through the item channel.
-///
 /// Append the PR/MR fields a row filters on — reference (`#123`/`!7`), title,
 /// author — to `text`, space-separated, in the order shared by worktree rows
 /// and listed `--prs` rows. A PR thus filters identically however it's shown,
@@ -433,6 +458,14 @@ pub(super) fn push_pr_search_tokens(
     }
 }
 
+/// Wrapper to implement SkimItem for ListItem.
+///
+/// Progressive updates live inside `rendered` — the picker handler rewrites
+/// the ANSI-colored display string in place as task results arrive. skim 4.x
+/// renders on demand, so the handler pokes an `Event::Render` after each
+/// mutation (see `progressive_handler`); skim then re-reads `display()` and the
+/// new value surfaces — no re-send through the item channel.
+///
 /// The matcher text (`text()`) is assembled live from `search_base` + the
 /// `gutter` glyph + the current `pr_status` slot, so a PR's reference, title,
 /// and author become filterable the moment the CI fetch lands them — the same
@@ -610,11 +643,13 @@ impl SkimItem for PickerRow {
         }
         // Record what this (selected) row is showing *before* reading the cache,
         // so a background fill that lands right after a miss still finds the key
-        // set and pokes a repaint (see `PreviewNotifier`). Keyed by `preview_key`
-        // so the awaited key matches the typed identity the background fill
-        // writes.
-        let preview_key = self.preview_key();
-        self.notifier.note_awaiting(&preview_key, mode);
+        // set and pokes a repaint (see `PreviewNotifier`). Keyed by
+        // `preview_cache_key` so the awaited key matches the typed identity and
+        // width the background fill writes. skim reports the pane's width
+        // border included; the text width is what renderers wrap to.
+        let width = PreviewStateData::text_width(context.width);
+        let cache_key = preview_cache_key(self.preview_key(), mode, width);
+        self.notifier.note_awaiting(&cache_key);
         // A miss on a local-git tab means the placeholder below would sit
         // until background precompute reaches this (row, mode) — in a large
         // repo, seconds. Ask the demand worker to compute it now; the fill
@@ -628,16 +663,16 @@ impl SkimItem for PickerRow {
         if let Some(local) = self.subject.local()
             && mode.is_local_git()
             && !local.morphed.load(Ordering::Relaxed)
-            && !self.preview_cache.contains_key(&(preview_key, mode))
+            && !self.preview_cache.contains_key(&cache_key)
         {
             local.demand.request(
                 Arc::clone(&local.item),
                 mode,
-                (context.width, context.height),
+                (width, context.height),
                 local.spawn_gen.clone(),
             );
         }
-        ItemPreview::AnsiText(self.render_preview(mode, context.width, context.height))
+        ItemPreview::AnsiText(self.render_preview(mode, width, context.height))
     }
 }
 
@@ -1154,14 +1189,14 @@ impl PickerRow {
             // kinds: `pr` renders from it, `comments` reads the background-fetched
             // thread when the row has a PR (always, for a `--prs` row).
             PreviewMode::Pr => self.render_pr_pane_cached(width),
-            PreviewMode::Comments => self.render_comments_pane(),
+            PreviewMode::Comments => self.render_comments_pane(width),
             // The local-checkout tabs (complete diff/working-tree/log/
             // branch-diff/upstream/summary) compute locally for a local row; a `--prs` row has no
             // checkout, so its `log` loads from the forge and the rest point at
             // the `pr` tab (see `render_listed_pr_mode`).
             _ => match self.subject.local() {
                 Some(_) => self.preview_for_mode(mode, width, height),
-                None => self.render_listed_pr_mode(mode),
+                None => self.render_listed_pr_mode(mode, width),
             },
         };
         // Every pane converges here, so the cap sits here too — a `comments`
@@ -1215,7 +1250,7 @@ impl PickerRow {
     /// for a `--prs` row, whose slot is static, `prs::listed_pr_row` removes it
     /// when the row is (re)built on an `alt-r` reload.
     pub(super) fn render_pr_pane_cached(&self, width: usize) -> String {
-        let key = (self.preview_key(), PreviewMode::Pr);
+        let key = preview_cache_key(self.preview_key(), PreviewMode::Pr, width);
         if let Some(cached) = self.preview_cache.get(&key) {
             return cached.value().clone();
         }
@@ -1250,7 +1285,7 @@ impl PickerRow {
     /// `pr` tab's empty/loading states, so the two PR-backed tabs stay consistent. The
     /// background fetch renders at the preview width, so this reads it back
     /// without re-wrapping (via `cached_or_loading`).
-    fn render_comments_pane(&self) -> String {
+    fn render_comments_pane(&self, width: usize) -> String {
         let reset = Reset;
         let branch = self.branch_name.as_str();
         match self.pr_preview() {
@@ -1264,7 +1299,7 @@ impl PickerRow {
             PrPreview::NoPr => {
                 cformat!("{INFO_SYMBOL}{reset} <bold>{branch}</>{reset} has no PR\n")
             }
-            PrPreview::HasPr(..) => self.cached_or_loading(PreviewMode::Comments),
+            PrPreview::HasPr(..) => self.cached_or_loading(PreviewMode::Comments, width),
         }
     }
 
@@ -1273,9 +1308,9 @@ impl PickerRow {
     /// background fetch (worktree rows' `comments`, `--prs` rows' `log`/
     /// `comments`) writes the same key, and the orchestrator pokes a repaint
     /// once it lands.
-    pub(super) fn cached_or_loading(&self, mode: PreviewMode) -> String {
+    pub(super) fn cached_or_loading(&self, mode: PreviewMode, width: usize) -> String {
         self.preview_cache
-            .get(&(self.preview_key(), mode))
+            .get(&preview_cache_key(self.preview_key(), mode, width))
             .map(|v| v.value().clone())
             .unwrap_or_else(|| super::prs::pr_deferred_loading(mode))
     }
@@ -1284,9 +1319,9 @@ impl PickerRow {
     /// `log` tab loads commits in the background and reads from the cache; the
     /// local-only tabs (complete diff, working-tree, branch-diff, upstream, summary) have no
     /// PR equivalent, so they point the user at the `pr` tab.
-    fn render_listed_pr_mode(&self, mode: PreviewMode) -> String {
+    fn render_listed_pr_mode(&self, mode: PreviewMode, width: usize) -> String {
         match mode {
-            PreviewMode::Log => self.cached_or_loading(PreviewMode::Log),
+            PreviewMode::Log => self.cached_or_loading(PreviewMode::Log, width),
             _ => super::prs::pr_row_empty_placeholder(),
         }
     }
@@ -1302,7 +1337,7 @@ impl PickerRow {
         // Reached only for a worktree row (the `Some(_)` arm in `render_preview`),
         // so the key is the canonical local identity the orchestrator
         // precomputes under.
-        let cache_key = (self.preview_key(), mode);
+        let cache_key = preview_cache_key(self.preview_key(), mode, width);
         let content = self
             .preview_cache
             .get(&cache_key)
@@ -1414,9 +1449,10 @@ impl PickerRow {
         let Ok(status) = repo.worktree_at(path).status_porcelain_cached() else {
             return WorktreeDiffState::Unknown;
         };
-        if status.trim().is_empty() {
+        if status.is_empty() {
             WorktreeDiffState::Clean
-        } else if status.lines().any(|line| line.starts_with("?? ")) {
+        } else if worktrunk::git::porcelain_entries_z(&status).any(|line| line.starts_with(b"?? "))
+        {
             WorktreeDiffState::HasUntracked
         } else {
             WorktreeDiffState::TrackedOnly
@@ -2074,6 +2110,33 @@ mod tests {
     /// full bar (the compact fallback has its own test).
     const WIDE: usize = 200;
 
+    #[test]
+    fn listed_pr_log_survives_a_width_change() {
+        // A `--prs` row fetches its `log` once, at the startup width. After a
+        // resize the pane renders at another width and must still find that
+        // fetch rather than fall back to a loading placeholder nothing refills.
+        let cache: PreviewCache = Arc::new(DashMap::new());
+        let pr_ref = PrRef::pr(42);
+        let row = PickerRow {
+            search_base: String::new(),
+            gutter: '#',
+            rendered: Arc::new(Mutex::new(String::new())),
+            branch_name: "feature".to_string(),
+            output_token: "pr:42".to_string(),
+            subject: PickerRowSubject::ChangeRequest(pr_ref),
+            preview_cache: Arc::clone(&cache),
+            pr_status: Arc::new(Mutex::new(None)),
+            notifier: PreviewNotifier::detached(),
+        };
+        cache.insert(
+            preview_cache_key(row.preview_key(), PreviewMode::Log, 58),
+            "abc12345  Fix it\n".to_string(),
+        );
+
+        let pane = row.render_preview(PreviewMode::Log, 99, 24);
+        assert!(pane.ends_with("abc12345  Fix it\n"), "pane: {pane:?}");
+    }
+
     /// A worktree row whose diff tabs all have content — every diff signal known
     /// and non-empty.
     const CONTENT_FULL: LocalContent = LocalContent {
@@ -2416,7 +2479,10 @@ mod tests {
             !plain.contains("comments"),
             "inactive label dropped: {plain:?}"
         );
-        assert!(!plain.contains("HEAD"), "inactive label dropped: {plain:?}");
+        assert!(
+            !plain.contains("committed"),
+            "inactive label dropped: {plain:?}"
+        );
         // The compact bar fits a narrow pane where the full bar would not.
         assert!(visual_width(&plain) <= 40, "fits the pane: {plain:?}");
 
@@ -2577,7 +2643,7 @@ mod tests {
         let cache_hit = {
             let preview_cache: PreviewCache = Arc::new(DashMap::new());
             preview_cache.insert(
-                (test_local_row_id("feature"), PreviewMode::Summary),
+                preview_cache_key(test_local_row_id("feature"), PreviewMode::Summary, 80),
                 "Add auth module\n\nImplements JWT-based authentication.".to_string(),
             );
             worktree_test_row("feature", preview_cache, None)
@@ -2767,25 +2833,25 @@ mod tests {
         // CI hasn't reported (None) → the shared "Fetching PR status…" hint (it
         // auto-resolves once the live status lands; see `PreviewNotifier`).
         let loading = row(None, Arc::new(DashMap::new()));
-        let pane = loading.render_comments_pane();
+        let pane = loading.render_comments_pane(80);
         assert!(pane.contains("Fetching PR status"), "loading: {pane:?}");
 
         // No PR (Some(None)) → "has no PR", matching the `pr` tab.
         let no_pr = row(Some(None), Arc::new(DashMap::new()));
         assert!(
-            no_pr.render_comments_pane().contains("has no PR"),
+            no_pr.render_comments_pane(80).contains("has no PR"),
             "no-pr state"
         );
 
         // A PR with the thread already cached → the cached thread is shown.
         let cache: PreviewCache = Arc::new(DashMap::new());
         cache.insert(
-            (test_local_row_id("feature"), PreviewMode::Comments),
+            preview_cache_key(test_local_row_id("feature"), PreviewMode::Comments, 80),
             "@octocat\nLooks good\n".to_string(),
         );
         let with_thread = row(pr_status(Some(PrRef::pr(7))), Arc::clone(&cache));
         assert_eq!(
-            with_thread.render_comments_pane(),
+            with_thread.render_comments_pane(80),
             "@octocat\nLooks good\n",
             "cached thread served verbatim"
         );
@@ -2794,7 +2860,7 @@ mod tests {
         // so a worktree row and a `--prs` row show the identical in-flight pane.
         let pending = row(pr_status(Some(PrRef::pr(7))), Arc::new(DashMap::new()));
         assert_eq!(
-            pending.render_comments_pane(),
+            pending.render_comments_pane(80),
             super::super::prs::pr_deferred_loading(PreviewMode::Comments),
             "cache miss falls back to the shared loading placeholder"
         );
@@ -2964,7 +3030,7 @@ mod tests {
         let cache: PreviewCache = Arc::new(DashMap::new());
         let row = worktree_test_row("feature", Arc::clone(&cache), None);
         cache.insert(
-            (row.preview_key(), PreviewMode::BranchDiff),
+            preview_cache_key(row.preview_key(), PreviewMode::BranchDiff, WIDE),
             "+ a line of diff\n".repeat(70_000),
         );
 
@@ -2985,7 +3051,7 @@ mod tests {
 
         // A pane under the cap is handed through whole, notice-free.
         cache.insert(
-            (row.preview_key(), PreviewMode::BranchDiff),
+            preview_cache_key(row.preview_key(), PreviewMode::BranchDiff, WIDE),
             "+ a line of diff\n".repeat(10),
         );
         let short = row.render_preview(PreviewMode::BranchDiff, WIDE, 24);
@@ -2997,7 +3063,7 @@ mod tests {
         // Exactly the budget, newline-terminated: the cut point is the end of
         // the body, so nothing is dropped and nothing is claimed.
         cache.insert(
-            (row.preview_key(), PreviewMode::BranchDiff),
+            preview_cache_key(row.preview_key(), PreviewMode::BranchDiff, WIDE),
             "+ a line of diff\n".repeat(MAX_PREVIEW_LINES),
         );
         let exact = row.render_preview(PreviewMode::BranchDiff, WIDE, 24);
@@ -3033,7 +3099,7 @@ mod tests {
         let cache: PreviewCache = Arc::new(DashMap::new());
         let slot: PrStatusSlot = Arc::new(Mutex::new(status("First title")));
         let local = test_local_checkout("feature");
-        let key = (PickerRowId::local(&local.item), PreviewMode::Pr);
+        let key = preview_cache_key(PickerRowId::local(&local.item), PreviewMode::Pr, 80);
         let row = PickerRow {
             search_base: String::new(),
             gutter: '@',
@@ -3719,10 +3785,11 @@ mod tests {
         repo.run_command(&["checkout", "feature"]).unwrap();
         let item = item_at(&repo, "feature");
         let output = PickerRow::compute_upstream_diff_preview(&repo, &item, 80);
-        // Diverged path runs the diff; symmetric difference includes both files.
+        // Diverged shows this branch's unique changes (merge-base..head), not
+        // upstream's.
         assert!(
-            output.contains("feat.txt") || output.contains("upstream.txt"),
-            "expected diverged diff, got: {output:?}"
+            output.contains("feat.txt") && !output.contains("upstream.txt"),
+            "expected the branch's side of the diverged diff, got: {output:?}"
         );
     }
 

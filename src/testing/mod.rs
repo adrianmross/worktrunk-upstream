@@ -532,6 +532,17 @@ pub fn allow_network_transports(cmd: &mut Command) {
     cmd.env_remove("GIT_ALLOW_PROTOCOL");
 }
 
+/// Overrides for each agent CLI's `is_*_available()` check: "1" or "0" stands
+/// in for the `which` lookup. [`configure_cli_command`] sets each to "0".
+const AGENT_CLI_DETECTION_VARS: [&str; 6] = [
+    "WORKTRUNK_TEST_AGY_INSTALLED",
+    "WORKTRUNK_TEST_CLAUDE_INSTALLED",
+    "WORKTRUNK_TEST_CODEX_INSTALLED",
+    "WORKTRUNK_TEST_OPENCODE_INSTALLED",
+    "WORKTRUNK_TEST_PI_INSTALLED",
+    "WORKTRUNK_TEST_OMP_INSTALLED",
+];
+
 /// Determinism knobs every isolated wt subprocess needs, whatever it's
 /// attached to.
 ///
@@ -1031,14 +1042,11 @@ pub fn configure_cli_command(cmd: &mut Command) {
     // of debug-level `[wt-trace]` records. Tests that need warn-level output
     // can opt in after command construction.
     cmd.env_remove("RUST_LOG");
-    // Treat Claude as not installed by default (tests can override with "1")
-    cmd.env("WORKTRUNK_TEST_CLAUDE_INSTALLED", "0");
-    // Treat Codex as not installed by default (tests can override with "1")
-    cmd.env("WORKTRUNK_TEST_CODEX_INSTALLED", "0");
-    // Treat OpenCode as not installed by default (tests can override with "1")
-    cmd.env("WORKTRUNK_TEST_OPENCODE_INSTALLED", "0");
-    // Treat Gemini as not installed by default (tests can override with "1")
-    cmd.env("WORKTRUNK_TEST_GEMINI_INSTALLED", "0");
+    // Treat every agent CLI as not installed by default, so a host install
+    // can't add sections to `wt config show` (tests can override with "1")
+    for var in AGENT_CLI_DETECTION_VARS {
+        cmd.env(var, "0");
+    }
 
     // Apply shared static env vars (see STATIC_TEST_ENV_VARS)
     for &(key, value) in STATIC_TEST_ENV_VARS {
@@ -1302,14 +1310,14 @@ pub struct TestRepo {
     test_approvals_path: PathBuf,
     /// Path to mock bin directory for gh/glab commands
     mock_bin_path: Option<PathBuf>,
+    /// Whether Antigravity CLI (`agy`) should be treated as installed
+    agy_installed: bool,
     /// Whether Claude CLI should be treated as installed
     claude_installed: bool,
     /// Whether Codex CLI should be treated as installed
     codex_installed: bool,
     /// Whether OpenCode CLI should be treated as installed
     opencode_installed: bool,
-    /// Whether Gemini CLI should be treated as installed
-    gemini_installed: bool,
     /// Whether to drop the `WORKTRUNK_TEST_*_INSTALLED` overrides so
     /// `is_*_available()` exercises its real `which::which` PATH lookup
     detect_clis_via_path: bool,
@@ -1494,10 +1502,10 @@ impl TestRepo {
             test_config_path: paths.wt,
             test_approvals_path: paths.approvals,
             mock_bin_path: None,
+            agy_installed: false,
             claude_installed: false,
             codex_installed: false,
             opencode_installed: false,
-            gemini_installed: false,
             detect_clis_via_path: false,
         }
     }
@@ -2363,42 +2371,49 @@ impl TestRepo {
         .unwrap();
     }
 
-    /// Setup mock `gemini` CLI as installed, listing no extensions
+    /// Setup mock `agy` CLI as installed, listing no plugins
     ///
-    /// Like [`Self::setup_mock_claude_installed`], the mock has to be on
-    /// `PATH` to answer, or the question reaches the developer's own Gemini
-    /// CLI. Call `setup_mock_ci_tools_unauthenticated()` first.
-    pub fn setup_mock_gemini_installed(&mut self) {
-        self.write_gemini_extensions_list(MockResponse::output("[]"));
-        self.gemini_installed = true;
+    /// Call `setup_mock_ci_tools_unauthenticated()` first.
+    pub fn setup_mock_agy_installed(&mut self) {
+        self.write_agy_plugins_list(MockResponse::output("[]"));
+        self.agy_installed = true;
     }
 
-    /// Setup mock `gemini` CLI as installed, listing the worktrunk extension
-    pub fn setup_mock_gemini_with_extension_installed(&mut self) {
-        self.write_gemini_extensions_list(MockResponse::output(
-            Self::GEMINI_EXTENSIONS_WITH_WORKTRUNK,
-        ));
-        self.gemini_installed = true;
+    /// Setup mock `agy` CLI as installed, listing the worktrunk plugin
+    pub fn setup_mock_agy_with_plugin_installed(&mut self) {
+        self.write_agy_plugins_list(MockResponse::output(Self::AGY_PLUGINS_WITH_WORKTRUNK));
+        self.agy_installed = true;
     }
 
-    /// `gemini extensions list -o json` holding the worktrunk extension
-    ///
-    /// Gemini CLI prints a bare array of extension objects carrying the
-    /// `name` the extension was installed under.
-    pub const GEMINI_EXTENSIONS_WITH_WORKTRUNK: &'static str = r#"[{"name":"worktrunk","version":"0.77.0","path":"/extensions/worktrunk","isActive":true}]"#;
-
-    /// Write a `gemini` mock whose only answer is `extensions list -o json`.
-    fn write_gemini_extensions_list(&self, list: MockResponse) {
+    /// Setup mock `agy` CLI with plugin install/uninstall support
+    pub fn setup_mock_agy_with_plugins(&mut self) {
         let mock_bin = self
             .mock_bin_path
             .as_ref()
             .expect("call setup_mock_ci_tools_unauthenticated() first");
-        MockConfig::new("gemini")
-            .command("extensions list", list)
+        MockConfig::new("agy")
+            .command("plugin list", MockResponse::output("[]"))
+            .command("plugin install", MockResponse::exit(0))
+            .command("plugin uninstall", MockResponse::exit(0))
+            .write(mock_bin);
+        self.agy_installed = true;
+    }
+
+    /// `agy plugin list --json` holding the worktrunk plugin.
+    pub const AGY_PLUGINS_WITH_WORKTRUNK: &'static str = r#"[{"name":"worktrunk","enabled":true,"version":"0.1.0","source":"antigravity","path":"/plugins/worktrunk"}]"#;
+
+    /// Write an `agy` mock whose only answer is `plugin list --json`.
+    fn write_agy_plugins_list(&self, list: MockResponse) {
+        let mock_bin = self
+            .mock_bin_path
+            .as_ref()
+            .expect("call setup_mock_ci_tools_unauthenticated() first");
+        MockConfig::new("agy")
+            .command("plugin list", list)
             .write(mock_bin);
     }
 
-    /// Make `claude`, `codex`, `opencode`, `omp`, `pi`, and `gemini` resolvable on `PATH`.
+    /// Make `agy`, `claude`, `codex`, `opencode`, `omp`, and `pi` resolvable on `PATH`.
     ///
     /// The `setup_mock_*_installed` helpers force detection through the
     /// `WORKTRUNK_TEST_*_INSTALLED` env overrides, so the `which::which`
@@ -2415,7 +2430,7 @@ impl TestRepo {
         // The mocks answer nothing, so each `--json` listing `wt config show`
         // asks for fails and the section renders its "not installed" hint.
         // What this test covers is the `which::which` detection above it.
-        for cli in ["claude", "codex", "opencode", "omp", "pi", "gemini"] {
+        for cli in ["agy", "claude", "codex", "opencode", "omp", "pi"] {
             MockConfig::new(cli).write(mock_bin);
         }
         self.detect_clis_via_path = true;
@@ -2827,7 +2842,8 @@ impl TestRepo {
     ///   should include `pullRequestId`, optionally `mergeStatus`,
     ///   `lastMergeSourceCommit.commitId`, and `repository.{name,project.name}`.
     /// * `runs_json` - JSON for `az pipelines runs list --output json`. Each entry
-    ///   should include `id`, optionally `status`, `result`, and `sourceVersion`.
+    ///   should include `id` and `repository.name` (runs from another repository
+    ///   are skipped), optionally `status`, `result`, and `sourceVersion`.
     pub fn setup_mock_az_with_ci_data(&mut self, pr_list_json: &str, runs_json: &str) {
         let mock_bin = self.temp_dir.path().join("mock-bin");
         std::fs::create_dir_all(&mock_bin).unwrap();
@@ -2900,7 +2916,7 @@ impl TestRepo {
     /// responses.
     ///
     /// Use this for testing Gitea CI status parsing. The mock handles:
-    /// - `tea api --include repos/{owner}/{repo}/pulls?state=open` → `pulls`
+    /// - `tea api --include repos/{owner}/{repo}/pulls?state=open…` → `pulls`
     /// - `tea api --include repos/{owner}/{repo}/commits/{head_sha}/status` →
     ///   `status`
     ///
@@ -2913,6 +2929,11 @@ impl TestRepo {
     /// * `owner`, `repo_name` - the Gitea repo the test's remote points at.
     /// * `head_sha` - the SHA used for the `commits/{sha}/status` lookup
     ///   (the feature branch's HEAD; also the PR head SHA in `pulls`).
+    /// * `pulls_heads` - the `head=` filters `pulls` answers: one per
+    ///   same-repo branch whose request should get it. Empty registers the
+    ///   unfiltered request a fork branch makes instead. Any other `pulls`
+    ///   request gets the status-shaped catch-all body, which doesn't parse as
+    ///   a PR list.
     /// * `pulls` - `(HTTP status, body)` for `tea api .../pulls`. On 200 the
     ///   body is a JSON array whose entries carry `mergeable`, `html_url`, and
     ///   `head.{ref,sha,repo.owner.login}`; on a 4xx/5xx it is whatever the
@@ -2929,6 +2950,7 @@ impl TestRepo {
         owner: &str,
         repo_name: &str,
         head_sha: &str,
+        pulls_heads: &[&str],
         pulls: (&str, &str),
         status: (&str, &str),
     ) {
@@ -2942,36 +2964,46 @@ impl TestRepo {
 
         // Keep `&limit=20` in sync with `MAX_PRS_TO_FETCH` in
         // `src/commands/list/ci_status/mod.rs`.
-        let pulls_path =
+        let pulls_base =
             format!("api --include repos/{owner}/{repo_name}/pulls?state=open&limit=20");
+        let pulls_paths: Vec<String> = if pulls_heads.is_empty() {
+            vec![pulls_base]
+        } else {
+            pulls_heads
+                .iter()
+                .map(|head| format!("{pulls_base}&head={head}"))
+                .collect()
+        };
         let status_path =
             format!("api --include repos/{owner}/{repo_name}/commits/{head_sha}/status");
 
-        MockConfig::new("tea")
+        let mut tea = MockConfig::new("tea")
             .version("tea version development (mock)")
             .command(
                 "logins list --output",
                 MockResponse::output(TEA_TEST_LOGINS),
-            )
-            .command(
-                &pulls_path,
+            );
+        for pulls_path in &pulls_paths {
+            tea = tea.command(
+                pulls_path,
                 MockResponse::file("tea_pulls.json")
                     .with_stderr(&tea_api_include_stderr(pulls_status)),
-            )
-            .command(
-                &status_path,
-                MockResponse::file("tea_status.json")
-                    .with_stderr(&tea_api_include_stderr(status_status)),
-            )
-            // Every other branch's commit has no statuses, so only `head_sha`'s
-            // row reflects `status`.
-            .command(
-                "api --include",
-                MockResponse::output(r#"{"state":"","total_count":0}"#)
-                    .with_stderr(&tea_api_include_stderr("200 OK")),
-            )
-            .command("_default", MockResponse::exit(1))
-            .write(&mock_bin);
+            );
+        }
+        tea.command(
+            &status_path,
+            MockResponse::file("tea_status.json")
+                .with_stderr(&tea_api_include_stderr(status_status)),
+        )
+        // Every other branch's commit has no statuses, so only `head_sha`'s
+        // row reflects `status`.
+        .command(
+            "api --include",
+            MockResponse::output(r#"{"state":"","total_count":0}"#)
+                .with_stderr(&tea_api_include_stderr("200 OK")),
+        )
+        .command("_default", MockResponse::exit(1))
+        .write(&mock_bin);
 
         // Other CI tools fail — platform detection is URL-based, but keep these
         // present-but-useless so a real tool on PATH can't interfere.
@@ -3099,17 +3131,13 @@ impl TestRepo {
         // executables prepended above. Otherwise each override forces
         // detection on for the CLIs whose `setup_mock_*_installed()` ran.
         if self.detect_clis_via_path {
-            for var in [
-                "WORKTRUNK_TEST_CLAUDE_INSTALLED",
-                "WORKTRUNK_TEST_CODEX_INSTALLED",
-                "WORKTRUNK_TEST_OPENCODE_INSTALLED",
-                "WORKTRUNK_TEST_PI_INSTALLED",
-                "WORKTRUNK_TEST_OMP_INSTALLED",
-                "WORKTRUNK_TEST_GEMINI_INSTALLED",
-            ] {
+            for var in AGENT_CLI_DETECTION_VARS {
                 cmd.env_remove(var);
             }
         } else {
+            if self.agy_installed {
+                cmd.env("WORKTRUNK_TEST_AGY_INSTALLED", "1");
+            }
             if self.claude_installed {
                 cmd.env("WORKTRUNK_TEST_CLAUDE_INSTALLED", "1");
             }
@@ -3118,9 +3146,6 @@ impl TestRepo {
             }
             if self.opencode_installed {
                 cmd.env("WORKTRUNK_TEST_OPENCODE_INSTALLED", "1");
-            }
-            if self.gemini_installed {
-                cmd.env("WORKTRUNK_TEST_GEMINI_INSTALLED", "1");
             }
         }
     }
@@ -3135,6 +3160,22 @@ impl TestRepo {
             .args(["config", &config_key, &json_value])
             .run()
             .unwrap();
+    }
+
+    /// Record `branch` as where `wt switch -` returns, without a worktree
+    /// path (as `wt config state previous-branch set` leaves it).
+    pub fn set_switch_previous(&self, branch: &str) {
+        crate::git::Repository::at(self.root_path())
+            .unwrap()
+            .set_switch_previous(branch)
+            .unwrap();
+    }
+
+    /// The branch `wt switch -` would return to.
+    pub fn switch_previous(&self) -> Option<String> {
+        crate::git::Repository::at(self.root_path())
+            .unwrap()
+            .switch_previous()
     }
 }
 
@@ -3986,6 +4027,24 @@ mod tests {
             matches!(rust_log, Some(None)),
             "RUST_LOG should be explicitly removed from CLI test children"
         );
+    }
+
+    #[test]
+    fn configure_cli_command_hides_host_agent_clis() {
+        let mut cmd = Command::new("true");
+        configure_cli_command(&mut cmd);
+
+        for var in AGENT_CLI_DETECTION_VARS {
+            let value = cmd
+                .get_envs()
+                .find(|(key, _)| key.to_string_lossy() == var)
+                .and_then(|(_, value)| value);
+            assert_eq!(
+                value.map(|v| v.to_string_lossy().into_owned()).as_deref(),
+                Some("0"),
+                "{var} should default to not installed"
+            );
+        }
     }
 
     /// The isolation the whole suite rests on, asserted where it is weakest.

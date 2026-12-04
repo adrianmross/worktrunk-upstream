@@ -133,17 +133,26 @@ fn custom_subcommand_scrubs_shell_exec_directives_and_preserves_cd() {
 if [ -n "${WORKTRUNK_DIRECTIVE_FILE+x}" ]; then
     printf 'retired write\n' >> "$WORKTRUNK_DIRECTIVE_FILE"
 fi
-printf 'retired=%s\ncd=%s\nexec=%s\n' "${WORKTRUNK_DIRECTIVE_FILE-unset}" "${WORKTRUNK_DIRECTIVE_CD_FILE-unset}" "${WORKTRUNK_DIRECTIVE_EXEC_FILE-unset}"
+printf 'retired=%s\ncd=%s\nexec=%s\nshell_cwd=%s\n' "${WORKTRUNK_DIRECTIVE_FILE-unset}" "${WORKTRUNK_DIRECTIVE_CD_FILE-unset}" "${WORKTRUNK_DIRECTIVE_EXEC_FILE-unset}" "${WORKTRUNK_SHELL_CWD-unset}"
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // `-C` moves the child but not the user's shell, so the shell cwd that
+    // travels with the CD directive is where `wt` was invoked.
+    let shell_dir = dunce::canonicalize(dir.path()).unwrap();
+    let child_dir = shell_dir.join("child");
+    std::fs::create_dir(&child_dir).unwrap();
 
     let mut cmd = wt_command();
     prepend_path(&mut cmd, dir.path());
     cmd.env(RETIRED_DIRECTIVE_FILE_ENV_VAR, &retired_file)
         .env(DIRECTIVE_CD_FILE_ENV_VAR, &cd_file)
         .env(DIRECTIVE_EXEC_FILE_ENV_VAR, &exec_file)
+        .current_dir(&shell_dir)
+        .arg("-C")
+        .arg(&child_dir)
         .arg("wt-test-extcmd-directives");
 
     let output = cmd.output().expect("failed to run wt");
@@ -159,6 +168,10 @@ printf 'retired=%s\ncd=%s\nexec=%s\n' "${WORKTRUNK_DIRECTIVE_FILE-unset}" "${WOR
         "{stdout}"
     );
     assert!(stdout.contains("exec=unset"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("shell_cwd={}\n", shell_dir.display())),
+        "{stdout}"
+    );
     assert_eq!(
         std::fs::read_to_string(&retired_file).unwrap(),
         "",
@@ -425,29 +438,27 @@ fn custom_subcommand_propagates_exit_code() {
 
 #[test]
 fn custom_subcommand_respects_global_dash_c_flag() {
-    // `wt -C <dir> foo` should run `wt-foo` with `<dir>` as its cwd. We verify
-    // by reading argv, not cwd, because MockResponse doesn't reflect cwd —
-    // instead we run `pwd` via a shell wrapper using the `file` response. Too
-    // fiddly; simpler: use a unique temp dir as cwd and have the mock emit
-    // `$PWD` via its stderr field. Alas, MockResponse just emits literals.
-    //
-    // Instead: point `-C` at a sentinel dir, and have the mock exit 0. The
-    // assertion is indirect — if wt fails to chdir to the dir (because it
-    // doesn't exist from the parent's cwd), the child will still run because
-    // we pass an absolute path. So we verify by confirming the child ran and
-    // exited cleanly even though the parent's cwd is unrelated.
+    // `wt -C <dir> foo` runs `wt-foo` with `<dir>` as its cwd. The mock reads
+    // its config from `.`, and only the `-C` directory holds that config and
+    // the sentinel it prints, so a child started anywhere else can't print it.
+    let name = "wt-wt-test-extcmd-cwd";
+    let bin_dir = mock_bin_dir(name, MockResponse::file("sentinel.txt"));
     let target_dir = worktrunk::testing::tempdir().unwrap();
-    let dir = mock_bin_dir("wt-wt-test-extcmd-cwd", MockResponse::output("ok\n"));
+    std::fs::copy(
+        bin_dir.path().join(format!("{name}.json")),
+        target_dir.path().join(format!("{name}.json")),
+    )
+    .unwrap();
+    std::fs::write(target_dir.path().join("sentinel.txt"), "target-sentinel\n").unwrap();
+    let parent_dir = worktrunk::testing::tempdir().unwrap();
 
     let mut cmd = wt_command();
-    prepend_path(&mut cmd, dir.path());
-    cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", dir.path());
-    cmd.current_dir(std::env::temp_dir());
-    cmd.args([
-        "-C",
-        target_dir.path().to_str().unwrap(),
-        "wt-test-extcmd-cwd",
-    ]);
+    prepend_path(&mut cmd, bin_dir.path());
+    cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", ".")
+        .current_dir(parent_dir.path())
+        .arg("-C")
+        .arg(target_dir.path())
+        .arg("wt-test-extcmd-cwd");
 
     let output = cmd.output().expect("failed to run wt");
     assert!(
@@ -455,6 +466,7 @@ fn custom_subcommand_respects_global_dash_c_flag() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "target-sentinel\n");
 }
 
 #[test]

@@ -60,17 +60,19 @@ pub struct WorktreeData {
     pub locked: Option<String>,
     pub prunable: Option<String>,
     pub working_tree_diff: Option<LineDiff>,
+    /// Outer None means status unresolved; inner None means no available file mtime.
+    pub newest_file_mtime: Option<Option<i64>>,
     /// Working-tree change flags (tracked/untracked/modified). `None` = not yet
     /// loaded; `Some` = loaded (possibly empty). Fed by the `WorkingTreeDiff` task.
     pub working_tree_status: Option<WorkingTreeStatus>,
     /// Whether the working tree has merge conflicts in tracked files. `None` =
     /// not yet loaded; `Some` = loaded. Fed by the `WorkingTreeDiff` task.
     pub has_conflicts: Option<bool>,
-    /// Result of `WorkingTreeConflicts` task (`--full` mode only). Outer `None`
-    /// = task hasn't run yet. Outer `Some(None)` = task ran but working tree
-    /// had no tracked result, so fall back to the committed-HEAD merge-tree
-    /// check. Outer `Some(Some(b))` = tracked working tree state was probed,
-    /// `b` is the conflict result.
+    /// Result of `WorkingTreeConflicts` task. Outer `None` = task hasn't run
+    /// yet. Outer `Some(None)` = task ran but working tree had no tracked
+    /// result, so fall back to the committed-HEAD merge-tree check. Outer
+    /// `Some(Some(b))` = tracked working tree state was probed, `b` is the
+    /// conflict result.
     pub has_working_tree_conflicts: Option<Option<bool>>,
     /// Git operation in progress. Outer `None` = not yet loaded;
     /// `Some(None)` = loaded, no operation in progress.
@@ -316,7 +318,7 @@ pub struct ListItem {
     pub status_symbols: StatusSymbols,
 
     /// Pre-formatted single-line representation for statusline tools.
-    /// Format: `branch  status  @working  commits  ^branch_diff  upstream  ci` (2-space separators)
+    /// Format: `branch  status  @working  commits  ^branch_diff  upstream  ci  url` (2-space separators)
     ///
     /// Populated by [`finalize_display`](Self::finalize_display); read by
     /// `JsonItem` for the `statusline` field.
@@ -514,10 +516,6 @@ impl ListItem {
         &self.branch_ref.commit_sha
     }
 
-    pub fn branch_diff(&self) -> Option<&BranchDiffTotals> {
-        self.branch_diff.as_ref()
-    }
-
     pub fn worktree_data(&self) -> Option<&WorktreeData> {
         match &self.kind {
             ItemKind::Worktree(data) => Some(data),
@@ -639,7 +637,7 @@ impl ListItem {
         }
 
         // 5. Branch diff vs main (priority 6)
-        if let Some(branch_diff) = self.branch_diff()
+        if let Some(branch_diff) = &self.branch_diff
             && !branch_diff.diff.is_empty()
             && let Some(formatted) = ColumnKind::BranchDiff
                 .format_diff_plain(branch_diff.diff.added, branch_diff.diff.deleted)
@@ -1190,13 +1188,6 @@ mod tests {
 
         item.reclassify_as_branch("feature".into());
         assert_eq!(item.id(), BranchRef::local_branch("feature", "abc123").id());
-    }
-
-    #[test]
-    fn test_list_item_branch_diff() {
-        let item = ListItem::new_branch("abc123".to_string(), "feature".to_string());
-        // New items have no branch_diff computed yet
-        assert!(item.branch_diff().is_none());
     }
 
     #[test]

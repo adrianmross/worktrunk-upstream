@@ -8,6 +8,7 @@ use ansi_str::AnsiStr;
 use insta_cmd::assert_cmd_snapshot;
 use rstest::rstest;
 use std::fs;
+use std::path::Path;
 use worktrunk::shell_exec::Cmd;
 
 /// Helper to get the current branch in a directory
@@ -831,6 +832,85 @@ fn test_promote_swap_respects_worktreeinclude(mut repo: TestRepo) {
     );
 }
 
+/// Commit the same .gitignore and .worktreeinclude on main and in `feature`.
+fn commit_ignore_and_include(repo: &TestRepo, feature_path: &Path, ignore: &str, include: &str) {
+    for dir in [repo.root_path(), feature_path] {
+        fs::write(dir.join(".gitignore"), ignore).unwrap();
+        fs::write(dir.join(".worktreeinclude"), include).unwrap();
+        repo.run_git_in(dir, &["add", ".gitignore", ".worktreeinclude"]);
+        repo.run_git_in(dir, &["commit", "-m", "add ignore and include"]);
+    }
+}
+
+/// An include pattern naming a path inside a wholly ignored directory swaps
+/// that path and leaves its siblings. VCS state inside a built-in excluded
+/// directory stays put even when a pattern names it.
+#[rstest]
+fn test_promote_swap_include_inside_ignored_directory(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    commit_ignore_and_include(
+        &repo,
+        &feature_path,
+        ".cache/\n.jj/\n",
+        ".cache/types/\n.jj/repo/\n",
+    );
+    for (dir, name) in [
+        (repo.root_path(), "main"),
+        (feature_path.as_path(), "feature"),
+    ] {
+        for sub in [".cache/types", ".cache/other", ".jj/repo"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+            fs::write(dir.join(sub).join("f"), name).unwrap();
+        }
+    }
+
+    let output = repo
+        .wt_command()
+        .args(["step", "promote", "feature"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let read = |dir: &Path, sub: &str| fs::read_to_string(dir.join(sub).join("f")).unwrap();
+    assert_eq!(read(repo.root_path(), ".cache/types"), "feature");
+    assert_eq!(read(&feature_path, ".cache/types"), "main");
+    assert_eq!(read(repo.root_path(), ".cache/other"), "main");
+    assert_eq!(read(repo.root_path(), ".jj/repo"), "main");
+    assert_eq!(read(&feature_path, ".jj/repo"), "feature");
+}
+
+/// A destination reached through a symlinked directory outside the worktree
+/// fails the promote and leaves the outside directory untouched.
+#[cfg(unix)]
+#[rstest]
+fn test_promote_swap_refuses_destination_outside_worktree(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    commit_ignore_and_include(&repo, &feature_path, ".cache\n", ".cache/types/\n");
+    fs::create_dir_all(repo.root_path().join(".cache/types")).unwrap();
+    fs::write(repo.root_path().join(".cache/types/f"), "main").unwrap();
+    let outside = repo.root_path().parent().unwrap().join("outside-cache");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, feature_path.join(".cache")).unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["step", "promote", "feature"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("refusing to write outside destination worktree"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
 /// No stale staging directory left after successful promote
 #[rstest]
 fn test_promote_swap_no_staging_leftover(mut repo: TestRepo) {
@@ -919,6 +999,33 @@ fn test_promote_swap_does_not_touch_tracked_files(mut repo: TestRepo) {
         fs::read_to_string(feature_path.join("build/main.o")).unwrap(),
         "main obj"
     );
+}
+
+/// `git switch` fails with its `post-checkout` hook, after the ignored files have
+/// been staged. They're then the only copy, so the error has to name them.
+#[rstest]
+#[cfg(unix)]
+fn test_promote_exchange_failure_names_staged_files(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _settings_guard = setup_snapshot_settings(&repo).bind_to_scope();
+    commit_gitignore(&repo, repo.root_path(), "local\n");
+    repo.add_worktree("feature");
+    fs::write(repo.root_path().join("local"), "main data").unwrap();
+    let hook = repo.root_path().join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["promote", "feature"],
+        None
+    ));
+
+    let staged = repo.root_path().join(".git/wt/staging/promote/a/local");
+    assert_eq!(fs::read_to_string(staged).unwrap(), "main data");
 }
 
 /// Test that promote bails with guidance when stale staging directory exists

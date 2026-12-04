@@ -34,13 +34,16 @@ use worktrunk::config::HookSource;
 pub struct PreparedCommand {
     pub name: Option<String>,
     /// Raw template, rendered against `context` when the command runs.
-    /// Execution paths validate syntax via [`PreparedPipeline::validated`];
-    /// rendering is deferred so `vars.*` set by earlier pipeline steps are
-    /// read fresh from git config.
+    /// Execution paths reject what the frozen context already decides via
+    /// [`PreparedPipeline::validated`]; rendering is deferred so `vars.*` set
+    /// by earlier pipeline steps are read fresh from git config.
     pub template: String,
     /// Template variables, frozen at preparation. Serialized to JSON only at
     /// the process boundary (the background pipeline spec).
     pub context: TemplateContext,
+    /// The hook's starting commit before CLI template overrides apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_head: Option<String>,
     /// Hook identity from [`HookSource::hook_label`], or the alias name.
     pub template_name: String,
     /// Label for the per-command announcement summary and render span.
@@ -181,11 +184,12 @@ pub enum FailureStrategy {
 pub struct CommandContext<'a> {
     /// The repository, rooted at the worktree this operation acts on.
     ///
-    /// For hooks this field is load-bearing: `ctx.repo.load_project_config()` is
-    /// how a hook gets its `.config/wt.toml`, so whichever worktree `repo` is
-    /// rooted at decides which file is read. The per-hook mapping (and why each
-    /// construction site picks the root it does) is the spec in the
-    /// [`super::hooks`] module docs.
+    /// For invocation-resolved hooks (`pre-commit`, `post-commit`, `pre-switch`,
+    /// `wt hook`) this field is load-bearing: `ctx.repo.load_project_config()`
+    /// is how such a hook gets its `.config/wt.toml`, so whichever worktree
+    /// `repo` is rooted at decides which file is read. Plan-backed hooks carry
+    /// their commands in an `ApprovedHookPlan` and use `repo` only to render.
+    /// The per-hook mapping is the spec in the [`super::hooks`] module docs.
     pub repo: &'a Repository,
     pub config: &'a UserConfig,
     /// Current branch name, if on a branch (None in detached HEAD state).
@@ -193,6 +197,11 @@ pub struct CommandContext<'a> {
     pub worktree_path: &'a Path,
     pub yes: bool,
     pub stdin: ForegroundStdin,
+    /// Template bindings applied after the base context is built: a manual
+    /// `wt hook <type>`'s `--KEY=VALUE` bindings and forwarded `args`. Kept
+    /// apart from `extra_vars` so a `--commit=…` binding can't change the
+    /// starting commit a hook log records.
+    template_overrides: &'a [(&'a str, &'a str)],
 }
 
 impl<'a> CommandContext<'a> {
@@ -210,7 +219,13 @@ impl<'a> CommandContext<'a> {
             worktree_path,
             yes,
             stdin: ForegroundStdin::Inherit,
+            template_overrides: &[],
         }
+    }
+
+    pub(super) fn with_template_overrides(mut self, overrides: &'a [(&'a str, &'a str)]) -> Self {
+        self.template_overrides = overrides;
+        self
     }
 
     /// Set input ownership when the caller runs this pipeline concurrently.
@@ -340,14 +355,19 @@ pub fn build_hook_context(
     // Detached HEAD (`ctx.branch == None`) must read HEAD from
     // `ctx.worktree_path`, not the running worktree: `wt step for-each`
     // iterates over sibling worktrees, and a sibling on detached HEAD has a
-    // different HEAD than the worktree `wt` runs in. Branched contexts go
-    // through `rev-parse <branch>`, which is repo-wide.
+    // different HEAD than the worktree `wt` runs in. Use the full local ref
+    // for a named branch so a tag with the same name cannot shadow it.
     if scope.wants("commit") || scope.wants("short_commit") {
         let _span = Span::new("var_commit");
         let commit = match ctx.branch {
             Some(branch) => ctx
                 .repo
-                .run_command(&["rev-parse", "--verify", "--end-of-options", branch])
+                .run_command(&[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("refs/heads/{branch}"),
+                ])
                 .ok()
                 .map(|s| s.trim().to_owned()),
             None => ctx
@@ -410,10 +430,8 @@ pub fn build_hook_context(
 /// Drain a sequence of command results, returning the first error.
 ///
 /// All items are consumed before returning, so callers can be sure every
-/// spawned child or joined thread has completed even when one item already
-/// errored. Used by alias and pipeline concurrent groups, which both want
-/// "wait all, return first error" semantics around different concurrency
-/// primitives (in-process threads vs OS subprocesses).
+/// spawned child has been waited on even when one item already errored. Used
+/// by background pipelines' concurrent groups (`run_pipeline`).
 pub fn wait_first_error<E>(
     results: impl IntoIterator<Item = std::result::Result<(), E>>,
 ) -> std::result::Result<(), E> {
@@ -795,7 +813,7 @@ pub fn map_config_steps(
         .collect()
 }
 
-/// A prepared pipeline that has not yet chosen a syntax-error policy.
+/// A prepared pipeline that has not yet chosen a template-error policy.
 ///
 /// [`prepare_steps`] returns this rather than the steps themselves so the
 /// choice is a method call the compiler demands: running hooks takes
@@ -807,19 +825,29 @@ pub fn map_config_steps(
 pub struct PreparedPipeline(Vec<PreparedStep>);
 
 impl PreparedPipeline {
-    /// The steps, rejected if any template cannot parse — so a pipeline that
-    /// cannot render in full never starts.
+    /// The steps, rejected if any template fails in a way the frozen context
+    /// already decides — so a pipeline that cannot render in full never
+    /// starts, in the foreground or the background.
     ///
-    /// Semantic errors (undefined variable, filter failure) are not checked:
-    /// rendering is deferred, so they surface at the failing step.
-    pub fn validated(self) -> Result<Vec<PreparedStep>> {
+    /// Two failures are decided now: a template that cannot parse, and one
+    /// whose render fails without reading anything an earlier step can change
+    /// (see [`TemplateContext::known_expansion_error`]), such as an unguarded
+    /// `{{ branch }}` in a detached worktree. A failure that depends on
+    /// `vars.*` or a template function surfaces when its step runs.
+    pub fn validated(self, repo: &Repository) -> Result<Vec<PreparedStep>> {
         for cmd in self.0.iter().flat_map(PreparedStep::commands) {
             validate_template_syntax(&cmd.template, &cmd.template_name)?;
+            if let Some(err) =
+                cmd.context
+                    .known_expansion_error(&cmd.template, repo, &cmd.template_name)
+            {
+                return Err(err.into());
+            }
         }
         Ok(self.0)
     }
 
-    /// The steps with no syntax check, for `wt hook show --expanded`: a
+    /// The steps with no template check, for `wt hook show --expanded`: a
     /// listing annotates a broken template in place rather than blanking the
     /// rest of the listing.
     pub fn into_unvalidated(self) -> Vec<PreparedStep> {
@@ -832,11 +860,10 @@ impl PreparedPipeline {
 /// and background) and the `wt hook show --expanded` listing come through here,
 /// so a context key added here reaches both with no second edit.
 ///
-/// Each command freezes its context and keeps its raw template;
-/// rendering happens when the command runs, so semantic errors (undefined
-/// variable, filter failure) surface at the failing step. The returned
-/// [`PreparedPipeline`] makes the caller choose what an unparsable template
-/// does.
+/// Each command freezes its context and keeps its raw template; rendering
+/// happens when the command runs, so `vars.*` set by an earlier step are read
+/// fresh. The returned [`PreparedPipeline`] makes the caller choose what a
+/// template that cannot render does.
 pub fn prepare_steps(
     command_config: &CommandConfig,
     ctx: &CommandContext<'_>,
@@ -846,13 +873,20 @@ pub fn prepare_steps(
 ) -> anyhow::Result<PreparedPipeline> {
     // Built once per pipeline — build_hook_context spawns git subprocesses.
     let mut base_context = build_hook_context(ctx, extra_vars, VarScope::All)?;
+    let hook_head = base_context
+        .get("commit")
+        .filter(|head| !head.is_empty())
+        .map(str::to_owned);
+    for &(key, value) in ctx.template_overrides {
+        base_context.insert(key, value);
+    }
 
     // hook_type is always available as a template variable
     base_context.insert("hook_type", hook_type.to_string());
     // `{{ args }}` is always available in hook scope. Default to an empty
     // JSON sequence (rendered via ShellArgs rehydration) so templates can
-    // use `{{ args }}` unconditionally. Manual `wt hook <type>` overrides
-    // via extra_vars earlier in the chain; internal invocations (merge,
+    // use `{{ args }}` unconditionally. Manual `wt hook <type>` sets it
+    // through `template_overrides` above; internal invocations (merge,
     // switch, etc.) leave the default in place.
     if base_context
         .get(worktrunk::config::ALIAS_ARGS_KEY)
@@ -874,6 +908,7 @@ pub fn prepare_steps(
             name: cmd.name.clone(),
             template: cmd.template.clone(),
             context: cmd_context,
+            hook_head: hook_head.clone(),
             template_name,
             label: source.command_label(cmd.name.as_deref()),
         })
@@ -891,6 +926,7 @@ mod tests {
             name: name.map(String::from),
             template: "echo test".to_string(),
             context: TemplateContext::default(),
+            hook_head: None,
             template_name: label.clone(),
             label,
         }
@@ -933,7 +969,7 @@ mod tests {
             .path()
             .join("missing-cwd");
         let shell = worktrunk::shell_exec::ShellConfig::get().unwrap();
-        let error = worktrunk::shell_exec::Cmd::new(shell.executable.to_string_lossy())
+        let error = worktrunk::shell_exec::Cmd::new(&shell.executable)
             .current_dir(&missing)
             .run()
             .unwrap_err();

@@ -1,5 +1,131 @@
 # Changelog
 
+## 0.83.0
+
+### Improved
+
+- **PyPI wheels (experimental)**: releases publish `worktrunk` to PyPI as platform wheels holding the same binaries as GitHub Releases, so `uv tool install worktrunk` or `pip install worktrunk` installs `wt` and `git-wt`, and `uvx --from worktrunk wt` runs it without installing. ([#4823](https://github.com/max-sixty/worktrunk/pull/4823), thanks @fresh2dev for [#4822](https://github.com/max-sixty/worktrunk/issues/4822))
+
+- **Editor schemas for config files**: JSON Schemas for user and project config are published under `worktrunk.dev/schema/`. A `#:schema` line at the top of a config file lets Taplo and Tombi complete keys and flag misspelled ones. [Docs](https://worktrunk.dev/config/#editor-schemas) ([#4726](https://github.com/max-sixty/worktrunk/pull/4726), thanks @FlavioAmurrioCS)
+
+- **Claude Code plugin install needs Claude Code 2.1.292**: `wt config plugins claude install` and the docs use `claude plugin install worktrunk --marketplace max-sixty/worktrunk`, which adds the marketplace when it's missing and which older Claude Code rejects. [Docs](https://worktrunk.dev/claude-code/#claude-code) ([#4843](https://github.com/max-sixty/worktrunk/pull/4843))
+
+- **Retry hint after failed setup**: when `pre-start` fails as `wt switch` creates a worktree, the error suggests a `wt hook pre-start` command that reruns setup there with the switch's variables. The old `--no-hooks` hint led to "branch already exists", or to a worktree whose setup never ran. ([#4705](https://github.com/max-sixty/worktrunk/pull/4705), thanks @ee-prog for [#4143](https://github.com/max-sixty/worktrunk/issues/4143))
+
+- **Help through forwarding aliases**: an alias that references `{{ args }}` receives `--help` and `-h` as arguments, so with `sw = "wt switch {{ args }}"`, `wt sw --help` shows `wt switch` help. Such an alias now runs on `--help`, every pipeline step included, where 0.82.0 ran nothing. Other aliases still point to `wt config alias show`. ([#4856](https://github.com/max-sixty/worktrunk/pull/4856), thanks @sdi2200262)
+
+- **Last activity and forge API host in list JSON**: schema 2 adds `worktree.modified_at`, the later of the HEAD commit time and the newest changed or untracked file's mtime. Both schemas report a configured `forge.hostname` as `api_host` (`repo.forge.api_host` in schema 2, `repo.api_host` in schema 1). [Docs](https://worktrunk.dev/list/#json-output) ([#4699](https://github.com/max-sixty/worktrunk/pull/4699), [#4857](https://github.com/max-sixty/worktrunk/pull/4857), thanks @zichen0116 and @sdi2200262, and @luiul for [#4515](https://github.com/max-sixty/worktrunk/issues/4515) and @owpac for [#4762](https://github.com/max-sixty/worktrunk/issues/4762))
+
+### Fixed
+
+- **Worktrees checked out inside a removed worktree**: when the nested checkout was gitignored in the outer worktree, or `--force` was passed, `wt remove` and `wt step prune` deleted it with its uncommitted files. `wt remove` now refuses such a target, and prune skips it. [Docs](https://worktrunk.dev/faq/#worktree-removal) ([#4861](https://github.com/max-sixty/worktrunk/pull/4861))
+
+- **aqua and mise installs**: 0.82.0's signing certificate named a recovery tag instead of `v0.82.0`, so aqua and mise's `aqua:` backend refused to install it. This release is signed under its own version tag. ([#4870](https://github.com/max-sixty/worktrunk/pull/4870), thanks @robfeldmann for [#4829](https://github.com/max-sixty/worktrunk/issues/4829))
+
+- **Picker**: the preview keeps its half-width split after a terminal resize, faint text on the selected row has more contrast, and exiting right after `alt-x` waits for the removal instead of abandoning it. ([#4867](https://github.com/max-sixty/worktrunk/pull/4867), [#4796](https://github.com/max-sixty/worktrunk/pull/4796), [#4861](https://github.com/max-sixty/worktrunk/pull/4861), thanks @disrupted for [#4793](https://github.com/max-sixty/worktrunk/issues/4793) and the request in [#1264](https://github.com/max-sixty/worktrunk/issues/1264))
+
+- **Hook templates that can't render**: an unguarded `{{ branch }}` in a detached worktree (as in jj-colocated repos), or a misspelled variable in a `post-commit`, `post-merge` or `post-remove` hook, now fails before either source's hook starts, and the command exits 1, as for a syntax error. These failed only in the background hook's log. [Docs](https://worktrunk.dev/hook/#template-variables) ([#4787](https://github.com/max-sixty/worktrunk/pull/4787))
+
+- **Agent plugins**: when `worktree-path` runs through a symlinked directory inside the repo, Claude Code's `WorktreeCreate` hook prints the resolved path, which Claude Code 2.1.325 requires. OpenCode 2.3 sessions set activity markers once the plugin is reinstalled with `wt config plugins opencode install`. The `wt-switch-create` skill no longer reads as reserving commits for the user's permission. ([#4814](https://github.com/max-sixty/worktrunk/pull/4814), [#4850](https://github.com/max-sixty/worktrunk/pull/4850), [#4828](https://github.com/max-sixty/worktrunk/pull/4828), thanks @ava-terra for [#4849](https://github.com/max-sixty/worktrunk/issues/4849))
+
+- **Shell integration**: PowerShell integration loaded from worktrunk's own binary skips Windows Terminal's `wt.exe` (the profile line `wt config shell install` writes still runs the first `wt` on `PATH`); once reinstalled with `wt config shell install nu`, the Nushell wrapper works with a user `open` alias; bash, zsh and fish no longer claim a `--source` meant for another command. ([#4786](https://github.com/max-sixty/worktrunk/pull/4786), [#4865](https://github.com/max-sixty/worktrunk/pull/4865), [#4833](https://github.com/max-sixty/worktrunk/pull/4833))
+
+- **Nix home-manager module**: `homeModules.default` defers to home-manager's own `programs.worktrunk` (26.11 and later) instead of failing with "already declared", and the flake package installs the agent skills home-manager links. ([#4788](https://github.com/max-sixty/worktrunk/pull/4788))
+
+- **`wt merge` from a linked default-branch worktree**: with the primary worktree on another branch, `wt merge <target>` run from the default branch's linked worktree merged, then skipped post-merge hooks and exited 1 with "Cannot remove the default branch". It now preserves that worktree and succeeds. ([#4853](https://github.com/max-sixty/worktrunk/pull/4853))
+
+- **Gitea and Forgejo**: on Forgejo 16+, CI status finds a same-repo branch's PR beyond the first 20 open PRs. `wt switch pr:N` checks out PR source branches named `pull/...`. ([#4864](https://github.com/max-sixty/worktrunk/pull/4864), [#4832](https://github.com/max-sixty/worktrunk/pull/4832))
+
+- **`wt list` with a missing HEAD object**: one worktree whose HEAD commit object was absent blanked Commit, Age and Message on every row. Now only that row loses them, with a warning, and schema 2 JSON reports its `head.short_sha` as `null` rather than `""`. ([#4852](https://github.com/max-sixty/worktrunk/pull/4852))
+
+- **Fixes for unusual setups**: `vars` keys must be lowercase and start with a letter, as git stores them; detached worktrees keep separate summaries; the leftover-branch hint keeps `--path` and `--execute`; unchanged switch history skips rewriting `.git/config`; a failed `wt step promote` names where it staged ignored files; `wt list` marks no row primary in a bare repo without a default-branch worktree. ([#4830](https://github.com/max-sixty/worktrunk/pull/4830), [#4840](https://github.com/max-sixty/worktrunk/pull/4840), [#4841](https://github.com/max-sixty/worktrunk/pull/4841), [#4866](https://github.com/max-sixty/worktrunk/pull/4866), [#4861](https://github.com/max-sixty/worktrunk/pull/4861), [#4785](https://github.com/max-sixty/worktrunk/pull/4785))
+
+### Documentation
+
+- **FAQ inventories**: "What files does Worktrunk create?" lists `wt step squash --dry-run`'s temporary index and says `wt remove` deletes the branch only when merged; "What commands does Worktrunk execute?" lists forge CLIs for PR and MR lookups. ([#4831](https://github.com/max-sixty/worktrunk/pull/4831), [#4847](https://github.com/max-sixty/worktrunk/pull/4847))
+
+### Internal
+
+- **MSRV is Rust 1.99.** ([#4811](https://github.com/max-sixty/worktrunk/pull/4811))
+
+- **minijinja 3.1**: templates render with minijinja 3.1, which treats undefined and none values differently in some filters, such as `join`, `first`, `last` and `length`. ([#4809](https://github.com/max-sixty/worktrunk/pull/4809))
+
+- **License files**: `LICENSE` is split into `LICENSE-MIT` and `LICENSE-APACHE`, so GitHub detects the dual license; the texts are unchanged. ([#4783](https://github.com/max-sixty/worktrunk/pull/4783))
+
+- **Source-build versions**: `wt --version` on a build from a git checkout describes only version tags (`v[0-9]*`), so another tag no longer names the version. ([#4791](https://github.com/max-sixty/worktrunk/pull/4791))
+
+- **Breaking Rust library changes**: `GitRepoInfo` gains a public `api_host` field ([#4857](https://github.com/max-sixty/worktrunk/pull/4857)), `GitError` a `WorktreeContainsWorktree` variant ([#4861](https://github.com/max-sixty/worktrunk/pull/4861)), and `WorkingTree::status_porcelain_cached` returns `git status --porcelain -z` bytes instead of a `String` ([#4699](https://github.com/max-sixty/worktrunk/pull/4699)).
+
+## 0.82.0
+
+### Improved
+
+- **Backups before forced removal**: `wt remove --force` snapshots the worktree, including untracked files, to `refs/wt-backup/<branch>` and prints a recovery command. Ignored files, changes inside submodules, and separate staged versions are excluded. A failed backup stops removal; an unreadable status still permits removal without one. [Docs](https://worktrunk.dev/remove/#force-flags) ([#4545](https://github.com/max-sixty/worktrunk/pull/4545), thanks @yajo for [#4544](https://github.com/max-sixty/worktrunk/issues/4544))
+
+- **Codex activity hooks ship separately**: skills stay in `worktrunk`; activity hooks move to `worktrunk-markers`, so skill updates don't trigger hook reapproval. (Breaking: existing installs need `codex plugin add worktrunk-markers@worktrunk` to retain activity markers after updating.) [Docs](https://worktrunk.dev/claude-code/#codex) ([#4707](https://github.com/max-sixty/worktrunk/pull/4707), thanks @win5do for [#4654](https://github.com/max-sixty/worktrunk/issues/4654))
+
+- **Claude Code `/wt-diff` pane**: shows the branch diff for worktrees the session has worked in, including work detected from subagents. Failed worktree lookups are retried, and tool errors reach Claude's hook diagnostics. [Docs](https://worktrunk.dev/claude-code/#wt-diff-pane-claude-code-only) ([#4638](https://github.com/max-sixty/worktrunk/pull/4638), [#4668](https://github.com/max-sixty/worktrunk/pull/4668), [#4689](https://github.com/max-sixty/worktrunk/pull/4689), thanks @rudycelekli and @Yash2031v)
+
+- **Shell completion**: typing `wt switch origin/` completes that remote's branches. Hook names honor per-project user overrides and source-qualified filters; completion honors `-C`, `--config`, config overrides, and alias precedence over executables on PATH. PowerShell filters suggestions by the typed prefix. ([#4613](https://github.com/max-sixty/worktrunk/pull/4613), [#4549](https://github.com/max-sixty/worktrunk/pull/4549), [#4551](https://github.com/max-sixty/worktrunk/pull/4551), [#4548](https://github.com/max-sixty/worktrunk/pull/4548), [#4560](https://github.com/max-sixty/worktrunk/pull/4560), [#4721](https://github.com/max-sixty/worktrunk/pull/4721), thanks @Bortlesboat, and @thernstig for [#4612](https://github.com/max-sixty/worktrunk/issues/4612))
+
+- **JSON survives later failures**: commands retain confirmed results when a later step fails, while diagnostics go to stderr and the exit status signals failure. `wt switch --format=json` emits one result after execution. List schema 1 reports the tracked remote branch when its name differs locally. ([#4345](https://github.com/max-sixty/worktrunk/pull/4345), [#4574](https://github.com/max-sixty/worktrunk/pull/4574), [#4584](https://github.com/max-sixty/worktrunk/pull/4584), [#4756](https://github.com/max-sixty/worktrunk/pull/4756))
+
+- **Removal feedback**: failures describe the surviving checkout and branch. `--delete-branch` is visible in help as the override for `delete-branch = false`, and the picker briefly confirms successful `Alt-x` removal. ([#4457](https://github.com/max-sixty/worktrunk/pull/4457), [#4615](https://github.com/max-sixty/worktrunk/pull/4615), [#4669](https://github.com/max-sixty/worktrunk/pull/4669), thanks @Yash2031v for the picker feedback and @cazador481 for [#4614](https://github.com/max-sixty/worktrunk/issues/4614))
+
+- **Fewer repeated Git operations**: committing skips the second staging pass when no pre-commit hook ran; concurrent list tasks share identical ahead/behind counts. ([#4540](https://github.com/max-sixty/worktrunk/pull/4540), [#4663](https://github.com/max-sixty/worktrunk/pull/4663))
+
+### Fixed
+
+- **Copying ignored files**: `.worktreeinclude` can select paths inside wholly ignored directories, such as `.cache/types/`. Copy and promotion also enforce destination containment before creating directories or moving files. ([#4751](https://github.com/max-sixty/worktrunk/pull/4751))
+
+- **Foreground cancellation**: signal handling closes races around child startup and completion, so Ctrl-C stops subsequent command steps. On Unix, `wt step tether` stops its supervised processes on interruption and now propagates a command's failure status. ([#4596](https://github.com/max-sixty/worktrunk/pull/4596), [#4609](https://github.com/max-sixty/worktrunk/pull/4609), [#4623](https://github.com/max-sixty/worktrunk/pull/4623), [#4598](https://github.com/max-sixty/worktrunk/pull/4598), thanks @drldavis for [#4622](https://github.com/max-sixty/worktrunk/issues/4622))
+
+- **Hook execution and feedback**: unselected templates no longer cause errors or consume arguments. Filtered background hooks retain independent user and project pipelines, and template failures identify the command. Background hooks running in different directories receive separate announcements. ([#4429](https://github.com/max-sixty/worktrunk/pull/4429), [#4781](https://github.com/max-sixty/worktrunk/pull/4781))
+
+- **Config loading**: rejected environment overrides warn and fall back to file settings consistently across commands; unreadable config files are reported instead of silently ignored. System-config deprecations point to the file that needs editing. ([#4358](https://github.com/max-sixty/worktrunk/pull/4358), [#4564](https://github.com/max-sixty/worktrunk/pull/4564), [#4767](https://github.com/max-sixty/worktrunk/pull/4767))
+
+- **State values**: clearing a key removes all repeated values. Branch-local reads and clears exclude variables belonging to branches whose names extend with `.vars.*`. State tables preserve literal pipes, links, and formatting characters. ([#4566](https://github.com/max-sixty/worktrunk/pull/4566), [#4779](https://github.com/max-sixty/worktrunk/pull/4779), [#4780](https://github.com/max-sixty/worktrunk/pull/4780))
+
+- **Log and terminal handling**: authentication-probe output is redacted from diagnostics; Unix logs use private permissions, and permission repair leaves symlink targets unchanged. Commit subjects, PR context, and list summaries escape terminal control characters. ([#4604](https://github.com/max-sixty/worktrunk/pull/4604), [#4611](https://github.com/max-sixty/worktrunk/pull/4611), [#4605](https://github.com/max-sixty/worktrunk/pull/4605), [#4730](https://github.com/max-sixty/worktrunk/pull/4730))
+
+- **SSH remotes with a non-default port**: port-less legacy project IDs no longer supply approvals or project settings to a different SSH server. Those repositories need port-qualified approvals and project overrides. ([#4606](https://github.com/max-sixty/worktrunk/pull/4606))
+
+- **Removal with submodules**: text-mode removal warns about submodule commits reachable from no remote; the warning does not prevent removal. Orphan cleanup preserves fsmonitor daemons serving live submodules. ([#4460](https://github.com/max-sixty/worktrunk/pull/4460), [#4729](https://github.com/max-sixty/worktrunk/pull/4729))
+
+- **Fork branch conflicts and GitHub Enterprise**: GitLab and Azure DevOps use a prefixed, fetch-only branch when a fork's branch name conflicts locally. GitHub Enterprise PR lookup uses the remote’s host, or a supplied PR URL’s host, when `gh` is authenticated there. ([#4542](https://github.com/max-sixty/worktrunk/pull/4542), [#4710](https://github.com/max-sixty/worktrunk/pull/4710), [#4722](https://github.com/max-sixty/worktrunk/pull/4722), thanks @anqorithm, and @pgilad-rna for [#4709](https://github.com/max-sixty/worktrunk/issues/4709))
+
+- **Azure DevOps remotes**: collection-prefixed URLs, legacy SSH URLs, and URLs omitting the project segment resolve the correct project for links and CI lookup. ([#4764](https://github.com/max-sixty/worktrunk/pull/4764), thanks @owpac for [#4763](https://github.com/max-sixty/worktrunk/issues/4763))
+
+- **Shell integration**: directory changes preserve trailing spaces, and PowerShell treats paths containing brackets literally. Installation continues configuring other shells after an rc-file error; uninstall matches recognized standalone setup lines and leaves customized lines for manual removal. ([#4608](https://github.com/max-sixty/worktrunk/pull/4608), [#4680](https://github.com/max-sixty/worktrunk/pull/4680), [#4583](https://github.com/max-sixty/worktrunk/pull/4583), [#4595](https://github.com/max-sixty/worktrunk/pull/4595), thanks @dajiaohuang for the PowerShell fix and @lucasfonte21 for [#4582](https://github.com/max-sixty/worktrunk/issues/4582))
+
+- **Agent plugins**: Claude's worktree-switching skill leaves the current worktree session before entering another by path. On Windows, Pi, oh-my-pi, and OpenCode select Worktrunk rather than Windows Terminal's `wt`; Claude activity markers are written without launching another `wt`. ([#4714](https://github.com/max-sixty/worktrunk/pull/4714), [#4698](https://github.com/max-sixty/worktrunk/pull/4698), [#4619](https://github.com/max-sixty/worktrunk/pull/4619), thanks @tian-yu200 for [#4697](https://github.com/max-sixty/worktrunk/issues/4697))
+
+- **Branch markers**: deleting a branch through Worktrunk or creating it with `wt switch --create` clears its marker, so reused names don't inherit stale activity. Clearing all markers preserves a state variable named `marker`. ([#4684](https://github.com/max-sixty/worktrunk/pull/4684), [#4704](https://github.com/max-sixty/worktrunk/pull/4704), [#4528](https://github.com/max-sixty/worktrunk/pull/4528), thanks @wsgavin for [#4683](https://github.com/max-sixty/worktrunk/issues/4683))
+
+- **List and picker display**: headers use `@` for HEAD and `^` for the default branch. Variation-selector emoji align; IPv6-only loopback servers are detected; the footer shows task progress; stale refreshes cannot overwrite removal layout. ([#4682](https://github.com/max-sixty/worktrunk/pull/4682), [#4694](https://github.com/max-sixty/worktrunk/pull/4694), [#4620](https://github.com/max-sixty/worktrunk/pull/4620), [#4708](https://github.com/max-sixty/worktrunk/pull/4708), [#4732](https://github.com/max-sixty/worktrunk/pull/4732), thanks @nixpulvis for [#4727](https://github.com/max-sixty/worktrunk/issues/4727), @saltcoffee for the IPv6 fix and @NorfeldtKnowit for [#4681](https://github.com/max-sixty/worktrunk/issues/4681))
+
+- **Numeric custom columns**: list-column validation accepts `int` and `float` filters on `vars.*` and `git.branch.*` values. ([#4775](https://github.com/max-sixty/worktrunk/pull/4775), thanks @adrian-gierakowski for [#1983](https://github.com/max-sixty/worktrunk/issues/1983))
+
+- **Linux process cleanup**: `wt remove --reap` discovers process working directories through `/proc`, avoiding a timed-out system-wide `lsof` scan. ([#4631](https://github.com/max-sixty/worktrunk/pull/4631), thanks @OmerFarukOruc for [#4630](https://github.com/max-sixty/worktrunk/issues/4630))
+
+- **Aliases and custom commands**: named aliases can be inspected outside a repository; project aliases display migrated template variables. Custom-command discovery excludes non-executable entries. ([#4547](https://github.com/max-sixty/worktrunk/pull/4547), [#4690](https://github.com/max-sixty/worktrunk/pull/4690), [#4565](https://github.com/max-sixty/worktrunk/pull/4565))
+
+- **Fixes for unusual setups**: slash-named remotes work in branch inventory; same-named tags don't affect the push range; non-UTF-8 environment entries no longer panic config loading; invalid alias arguments cannot fall through to a PATH executable; failed Git ref queries propagate as errors. ([#4271](https://github.com/max-sixty/worktrunk/pull/4271), [#4499](https://github.com/max-sixty/worktrunk/pull/4499), [#4563](https://github.com/max-sixty/worktrunk/pull/4563), [#4550](https://github.com/max-sixty/worktrunk/pull/4550), [#4562](https://github.com/max-sixty/worktrunk/pull/4562), thanks @Duang777)
+
+### Documentation
+
+- **Claude desktop worktrees**: clarifies that the desktop app skips the plugin’s worktree hooks, so its worktree sessions bypass Worktrunk. [Docs](https://worktrunk.dev/claude-code/#worktree-isolation-claude-code-and-opencode) ([#4777](https://github.com/max-sixty/worktrunk/pull/4777), thanks @chatoo2412 for [#4776](https://github.com/max-sixty/worktrunk/issues/4776))
+
+- **Interactive browser demo**: a [Try it page](https://worktrunk.dev/try-it/) runs Worktrunk in a browser workspace. ([#4280](https://github.com/max-sixty/worktrunk/pull/4280), [#4546](https://github.com/max-sixty/worktrunk/pull/4546), [#4579](https://github.com/max-sixty/worktrunk/pull/4579), [#4581](https://github.com/max-sixty/worktrunk/pull/4581), thanks @kooler)
+
+- **Guides and examples**: guides explain shortened list counts and the default base branch for Claude’s hook-created worktrees. Skill anchors and site icon links are repaired; the move-changes alias stops if stashing or restoring fails. ([#4575](https://github.com/max-sixty/worktrunk/pull/4575), [#4576](https://github.com/max-sixty/worktrunk/pull/4576), [#4688](https://github.com/max-sixty/worktrunk/pull/4688), [#4678](https://github.com/max-sixty/worktrunk/pull/4678), [#4770](https://github.com/max-sixty/worktrunk/pull/4770), [#4751](https://github.com/max-sixty/worktrunk/pull/4751), [#4719](https://github.com/max-sixty/worktrunk/pull/4719), thanks @viwe-monai)
+
+### Internal
+
+- **Temporary-index cleanup** reclaims abandoned scratch indexes while owner locks protect active operations, including removal backups. ([#4469](https://github.com/max-sixty/worktrunk/pull/4469), thanks @jonah-osmo)
+
+- **Breaking Rust library changes**: public types and function signatures changed; downstream crates need to update for 0.82.0.
+
 ## 0.81.0
 
 ### Improved

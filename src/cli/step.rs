@@ -403,6 +403,8 @@ The `target/` directory is huge (often 1-10GB). Copying with reflink cuts first 
 deps = "ln -sf {{ primary_worktree_path }}/node_modules ."
 ```
 
+Git sees the symlink as a file, so `.gitignore` needs `node_modules` without a trailing slash. `node_modules/` matches only directories: the link stays untracked, a commit can pick it up, and merging that commit replaces the primary worktree's `node_modules` with a link to itself.
+
 ### Python
 
 Virtual environments contain absolute paths and can't be copied. Use `uv sync` instead — it's fast enough that copying isn't worth it.
@@ -625,7 +627,7 @@ Gitignored files (build artifacts, `node_modules/`, `.env`) are swapped along wi
 
 In `wt list`, candidates show `_` (same commit) or `⊂` (content integrated). Run `--dry-run` to preview. See `wt remove --help` for the full integration criteria.
 
-Locked worktrees, worktrees with uncommitted changes, and the main worktree are always skipped. The current worktree is removed last, triggering cd to the primary worktree. Pre-remove and post-remove hooks run for each removal; a candidate whose hooks include an unapproved project command is skipped with `(approval required)` (pre-approve with `wt config approvals add`, or pass `--yes`).
+Locked worktrees, worktrees with uncommitted changes, worktrees containing another worktree, and the main worktree are always skipped. The current worktree is removed last, triggering cd to the primary worktree. Pre-remove and post-remove hooks run for each removal; a candidate whose hooks include an unapproved project command is skipped with `(approval required)` (pre-approve with `wt config approvals add`, or pass `--yes`).
 
 Prune removes worktrees concurrently, so hooks that write shared resources must coordinate those writes.
 
@@ -759,7 +761,7 @@ Move all mismatched worktrees:
 $ wt step relocate
 ```
 
-Auto-commit and clobber blockers (never fails):
+Auto-commit dirty worktrees and clobber non-worktree blockers:
 
 ```console
 $ wt step relocate --commit --clobber
@@ -816,6 +818,8 @@ refuses), unless `--commit` is passed.
 - **Dirty main worktree** (without `--commit`) — use `--commit` to auto-commit first
 - **Locked** — unlock with `git worktree unlock`
 - **Target blocked** (without `--clobber`) — use `--clobber` to backup blocker
+- **Target is a worktree outside this relocation** — relocate or remove that worktree first
+- **Unresolved conflicts** (with `--commit`) — resolve them first
 - **Detached HEAD** — no branch to compute expected path
 - **Running processes** (macOS, Linux) — a dev server, agent, or shell stands inside it; stop them and rerun `wt step relocate`
 "#)]

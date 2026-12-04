@@ -591,6 +591,11 @@ pub enum GitError {
         path: PathBuf,
         reason: Option<String>,
     },
+    WorktreeContainsWorktree {
+        /// The target's branch, or its directory name when detached.
+        name: String,
+        nested: PathBuf,
+    },
 
     // Merge/push errors
     ConflictingChanges {
@@ -646,9 +651,6 @@ pub enum GitError {
     },
     ParseError {
         message: String,
-    },
-    WorktreeIncludeParseError {
-        error: String,
     },
     LlmCommandFailed {
         command: String,
@@ -969,6 +971,11 @@ impl GitError {
                 cformat!("Cannot remove <bold>{branch}</>, worktree is locked{reason_text}")
             }
 
+            GitError::WorktreeContainsWorktree { name, nested } => {
+                let nested = format_path_for_display(nested);
+                cformat!("Cannot remove <bold>{name}</>; contains worktree @ <bold>{nested}</>")
+            }
+
             GitError::ConflictingChanges { target_branch, .. } => cformat!(
                 "Can't push to local <bold>{target_branch}</> branch: conflicting uncommitted changes"
             ),
@@ -1022,10 +1029,6 @@ impl GitError {
             GitError::ProjectConfigNotFound { .. } => "No project configuration found".to_string(),
 
             GitError::ParseError { message } => message.clone(),
-
-            GitError::WorktreeIncludeParseError { .. } => {
-                cformat!("Error parsing <bold>.worktreeinclude</>")
-            }
 
             GitError::WorktreeNotFound { branch } => {
                 cformat!("Branch <bold>{branch}</> has no worktree")
@@ -1089,9 +1092,10 @@ impl GitError {
     /// Write the styled diagnostic block, with optional switch-suggestion
     /// context propagated from a [`GitError::WithSwitchSuggestion`] wrapper.
     ///
-    /// Most variants ignore `ctx`. The three that render `wt switch` suggestions
-    /// (`BranchAlreadyExists`, `BranchNotFound`, `WorktreePathExists`) use it
-    /// to append extra flags and trailing args for a copy-pasteable command.
+    /// Most variants ignore `ctx`. The ones that render `wt switch` suggestions
+    /// (`BranchAlreadyExists`, `BranchNotFound`, `WorktreePathExists`,
+    /// `WorktreeCreationFailed`) use it to append extra flags and trailing args
+    /// for a copy-pasteable command.
     ///
     /// Called internally by [`Diagnostic::render`]; not part of the public API.
     fn write_render_with_ctx<W: std::fmt::Write>(
@@ -1382,7 +1386,10 @@ impl GitError {
                 // it here is what keeps the next `--create` run's `Branch …
                 // already exists` from reading as a fresh name collision.
                 let escaped = escape(Cow::Borrowed(branch.as_str()));
-                let switch_cmd = suggest_command("switch", &[branch], &[]);
+                let mut switch_cmd = suggest_command("switch", &[branch], &[]);
+                if let Some(ctx) = ctx {
+                    switch_cmd = ctx.apply(switch_cmd);
+                }
                 write!(
                     f,
                     "\n{}",
@@ -1467,6 +1474,19 @@ impl GitError {
                     error_message(&title),
                     hint_message(cformat!(
                         "To unlock, run <underline>git worktree unlock {path_display}</>"
+                    ))
+                )
+            }
+
+            GitError::WorktreeContainsWorktree { nested, .. } => {
+                let title = self.title();
+                let nested = format_path_for_display(nested);
+                write!(
+                    f,
+                    "{}\n{}",
+                    error_message(&title),
+                    hint_message(cformat!(
+                        "To remove the nested worktree first, run <underline>wt remove {nested}</>"
                     ))
                 )
             }
@@ -1650,11 +1670,6 @@ impl GitError {
             GitError::ParseError { .. } => {
                 let title = self.title();
                 write!(f, "{}", error_message(&title))
-            }
-
-            GitError::WorktreeIncludeParseError { error } => {
-                let title = self.title();
-                write!(f, "{}", format_error_block(error_message(&title), error))
             }
 
             GitError::WorktreeNotFound { branch } => {
@@ -2090,7 +2105,7 @@ impl ErrorExt for anyhow::Error {
 /// user's intent:
 /// - `wt merge` — user wants to merge, hooks run as part of that
 /// - `wt commit` — user wants to commit, pre-commit hooks run
-/// - `wt switch --create` — user wants a worktree, post-start hooks run
+/// - `wt switch --create` — user wants a worktree, pre-switch and pre-start hooks run
 ///
 /// ## When NOT to use
 ///
@@ -2106,7 +2121,31 @@ pub fn add_hook_skip_hint(err: anyhow::Error) -> anyhow::Error {
         // Not a hook failure — pass the typed leaf through unchanged.
         _ => return inner.into(),
     };
-    HookErrorWithHint { inner, hook_type }.into()
+    HookErrorWithHint {
+        inner,
+        hook_type,
+        retry_command: None,
+    }
+    .into()
+}
+
+/// If the error is a [`HookErrorWithHint`], replace its `--no-hooks` hint with
+/// one naming `command` as the way to retry the failed hooks. Pass-through for
+/// any other error.
+///
+/// For operations that leave state behind when a hook fails — `wt switch
+/// --create` keeps the new branch and worktree when `pre-start` fails, so
+/// re-running the switch, with or without `--no-hooks`, stops at the existing
+/// branch instead of running setup.
+pub fn add_hook_retry_hint(err: anyhow::Error, command: String) -> anyhow::Error {
+    match err.downcast::<HookErrorWithHint>() {
+        Ok(hinted) => HookErrorWithHint {
+            retry_command: Some(command),
+            ..hinted
+        }
+        .into(),
+        Err(err) => err,
+    }
 }
 
 /// Wrapper that displays a [`WorktrunkError::HookCommandFailed`] with a
@@ -2119,6 +2158,8 @@ pub fn add_hook_skip_hint(err: anyhow::Error) -> anyhow::Error {
 pub struct HookErrorWithHint {
     inner: WorktrunkError,
     hook_type: HookType,
+    /// Command that re-runs the failed hooks, set by [`add_hook_retry_hint`].
+    retry_command: Option<String>,
 }
 
 impl std::fmt::Display for HookErrorWithHint {
@@ -2134,14 +2175,17 @@ impl Diagnostic for HookErrorWithHint {
         // No empty-body fallback needed.
         // Can't derive command from hook type (e.g., PreRemove is used
         // by both `wt remove` and `wt merge`), so the hint stays generic.
-        format!(
-            "{}\n{}",
-            self.inner.render(),
-            hint_message(cformat!(
+        // A retry command replaces the `--no-hooks` hint: it's set where the
+        // failed operation kept its state, so re-running it would collide
+        // with that state rather than skip the hooks.
+        let hint = match &self.retry_command {
+            Some(command) => cformat!("To retry setup, run <underline>{command}</>"),
+            None => cformat!(
                 "To skip {} hooks, re-run with <underline>--no-hooks</>",
                 self.hook_type
-            ))
-        )
+            ),
+        };
+        format!("{}\n{}", self.inner.render(), hint_message(hint))
     }
 }
 
@@ -2531,6 +2575,40 @@ mod tests {
         }
         .into();
         assert!(!render_anyhow(&add_hook_skip_hint(err)).contains("--no-hooks"));
+    }
+
+    #[test]
+    fn snapshot_add_hook_retry_hint() {
+        let inner: anyhow::Error = WorktrunkError::HookCommandFailed {
+            hook_type: HookType::PreCreate,
+            source: HookSource::Project,
+            template: Some("npm ci".into()),
+            command_name: Some("deps".into()),
+            error: WorktrunkError::ChildProcessExited {
+                cancellation: None,
+                code: 1,
+                physical_signal: None,
+            }
+            .into(),
+        }
+        .into();
+        let err = add_hook_retry_hint(
+            add_hook_skip_hint(inner),
+            "wt -C /tmp/repo.feature hook pre-start --base=main".into(),
+        );
+        assert_snapshot!(render_anyhow(&err), @"
+        [31m✗[39m [31m[1mpre-start project:deps[22m failed (exit code 1)[39m
+        [2m↳[22m [2mTo retry setup, run [4mwt -C /tmp/repo.feature hook pre-start --base=main[24m[22m
+        ");
+
+        // Passes through errors without a --no-hooks hint unchanged
+        let err: anyhow::Error = GitError::Other {
+            message: "some error".into(),
+        }
+        .into();
+        assert!(
+            !render_anyhow(&add_hook_retry_hint(err, "wt hook pre-start".into())).contains("retry")
+        );
     }
 
     /// `Display` is the short single-line label per variant — no symbol,

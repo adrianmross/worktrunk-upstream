@@ -30,7 +30,7 @@ use worktrunk::git::IntegrationReason;
 use worktrunk::git::Repository;
 use worktrunk::git::{
     BranchDeletionMode, BranchDeletionOutcome, BranchDeletionResult, RemoveOptions,
-    delete_branch_if_safe, execute_branch_deletion, remove_worktree_with_cleanup,
+    delete_branch_if_safe, execute_branch_deletion, path_dir_name, remove_worktree_with_cleanup,
     stage_worktree_removal,
 };
 use worktrunk::path::{canonicalize_with_parents, format_path_for_display};
@@ -160,6 +160,7 @@ fn spawn_background_removal(
     main_path: &Path,
     removal: &BackgroundRemoval<'_>,
     log_label: &str,
+    removed_commit: Option<&str>,
     fallback_mode: BackgroundFallbackMode,
 ) -> CommandResult<BranchFate> {
     let spawn = |remove_command: &[OsString], operation: InternalOp| {
@@ -168,6 +169,7 @@ fn spawn_background_removal(
             main_path,
             remove_command,
             log_label,
+            removed_commit,
             &HookLog::Internal(operation),
         )
         .map(|_| ())
@@ -1583,10 +1585,9 @@ struct RemovalDisplayInfo {
 }
 
 impl RemovalDisplayInfo {
-    /// Build display info from the refreshed integration check (background mode).
-    ///
-    /// The caller refreshes this after `pre-remove` hooks and immediately
-    /// before staging/removing the worktree.
+    /// Build display info from the planning-time integration verdict
+    /// (background mode). The branch deletion itself re-decides against fresh
+    /// refs.
     fn from_precomputed(
         deletion_mode: BranchDeletionMode,
         pre_computed_integration: Option<IntegrationReason>,
@@ -1961,6 +1962,7 @@ fn handle_detached_removed_worktree_output(
                 planner_expected_retention: true,
             },
             "detached",
+            ctx.removed_commit,
             ctx.background_fallback(),
         )
     };
@@ -2078,6 +2080,7 @@ fn handle_named_removed_worktree_background(
             planner_expected_retention,
         },
         branch_name,
+        ctx.removed_commit,
         ctx.background_fallback(),
     );
 
@@ -2119,12 +2122,11 @@ fn handle_removed_worktree_output(
     if ctx.protect_nested_worktrees
         && let Some(nested) = worktrunk::git::remove::nested_worktree(&repo, ctx.worktree_path)?
     {
-        return Err(anyhow::anyhow!(cformat!(
-            "Cannot remove worktree @ <bold>{}</>; contains worktree @ <bold>{}</>",
-            format_path_for_display(ctx.worktree_path),
-            format_path_for_display(&nested)
-        ))
-        .into());
+        let name = ctx
+            .branch_name
+            .map_or_else(|| path_dir_name(ctx.worktree_path), |branch| branch)
+            .to_string();
+        return Err(GitError::WorktreeContainsWorktree { name, nested }.into());
     }
 
     // The pre-rename `ensure_clean` catches a hook-dirtied worktree, and the
@@ -2234,7 +2236,7 @@ fn remove_removed_worktree_silently(
 /// safe to pass through.
 ///
 /// - `DirectivePassthrough::default()` — scrubs all directive env vars from
-///   the child. Used by background hooks (outlive the parent shell).
+///   the child.
 /// - `DirectivePassthrough::inherit_from_env()` — re-adds CD. Used by aliases
 ///   and foreground hooks, which may emit `cd` directives.
 ///
@@ -2275,7 +2277,7 @@ pub fn execute_shell_command(
     redirect_stdout_to_stderr: bool,
     scrub_git_discovery: bool,
 ) -> anyhow::Result<()> {
-    // Flush stdout before executing command to ensure all our messages appear
+    // Flush stderr before executing command to ensure all our messages appear
     // before the child process output
     stderr().flush()?;
 

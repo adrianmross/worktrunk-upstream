@@ -58,7 +58,7 @@ concurrency:
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:
-    runs-on: "ubuntu-24.04"
+    runs-on: "ubuntu-26.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ !github.event.pull_request && github.ref_name || '' }}
@@ -259,7 +259,7 @@ jobs:
     needs:
       - plan
       - build-local-artifacts
-    runs-on: "ubuntu-24.04"
+    runs-on: "ubuntu-26.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
@@ -310,7 +310,7 @@ jobs:
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    runs-on: "ubuntu-24.04"
+    runs-on: "ubuntu-26.04"
     # id-token and attestations are for the packslip step below.
     # Gate OIDC on admin-controlled tags, alongside the other release jobs.
     environment: release
@@ -376,7 +376,7 @@ jobs:
         # continue-on-error only covers a step that exits; bound a stalled
         # Sigstore call so it cannot hold the release until the job timeout.
         timeout-minutes: 10
-        uses: jdx/packslip@44e50e5f64551234b4a382d991bd7f7f7d021d06 # v1.11.3
+        uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           artifacts: artifacts/worktrunk-*.tar.xz artifacts/worktrunk-*.zip
           bin: wt git-wt
@@ -424,7 +424,7 @@ jobs:
     needs:
       - plan
       - host
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: release
     permissions:
       contents: read
@@ -432,6 +432,8 @@ jobs:
     if: ${{ needs.plan.outputs.publishing == 'true' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
@@ -444,7 +446,7 @@ jobs:
     needs:
       - plan
       - host
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: release
     if: ${{ needs.plan.outputs.publishing == 'true' }}
     env:
@@ -467,7 +469,7 @@ jobs:
     needs:
       - plan
       - host
-    runs-on: "ubuntu-24.04"
+    runs-on: "ubuntu-26.04"
     environment: release
     env:
       GITHUB_USER: "worktrunk-bot"
@@ -498,11 +500,13 @@ jobs:
     needs:
       - plan
       - host
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: release
     if: ${{ needs.plan.outputs.publishing == 'true' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Update PKGBUILD version
         run: |
           VERSION="${{ needs.plan.outputs.tag }}"
@@ -520,6 +524,69 @@ jobs:
           commit_message: Update to ${{ needs.plan.outputs.tag }}
           updpkgsums: true
 
+  # Repackages the GitHub Release archives as wheels, so PyPI ships the same
+  # binaries (including the signed Windows one) rather than a second build.
+  # Runs on PRs against the latest release to exercise the packaging; only
+  # publish-pypi uploads. Prereleases are skipped, as for Homebrew.
+  build-pypi-wheels:
+    needs:
+      - plan
+      - host
+    if: ${{ always() && needs.plan.result == 'success' && (needs.plan.outputs.publishing != 'true' || needs.host.result == 'success') && !fromJson(needs.plan.outputs.val).announcement_is_prerelease }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          TAG="${RELEASE_TAG:-$(gh release view --json tagName --jq .tagName)}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/archives" \
+            --pattern 'worktrunk-*.tar.xz' --pattern 'worktrunk-*.zip' --pattern 'worktrunk-*.sha256'
+          cd "$RUNNER_TEMP/archives" && sha256sum -c worktrunk-*.sha256
+      - name: Build wheels
+        run: python3 .github/build-wheels.py --version "${TAG#v}" --out-dir pypi-dist "$RUNNER_TEMP"/archives/worktrunk-*.{tar.xz,zip}
+      - name: Check wheels
+        run: |
+          pipx run twine check --strict pypi-dist/*
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-index --find-links pypi-dist worktrunk
+          "$RUNNER_TEMP/venv/bin/wt" --version
+          "$RUNNER_TEMP/venv/bin/git-wt" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-wheels
+          path: pypi-dist/
+
+  # Auth is via PyPI Trusted Publishing (GitHub Actions OIDC), which needs a
+  # trusted publisher for the `worktrunk` project on PyPI scoped to this repo,
+  # the `release.yaml` workflow, and the `release` environment. Kept out of
+  # `announce`'s needs so a PyPI outage doesn't hold up the release.
+  publish-pypi:
+    needs:
+      - plan
+      - build-pypi-wheels
+    if: ${{ needs.plan.outputs.publishing == 'true' }}
+    runs-on: ubuntu-26.04
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pypi-wheels
+          path: pypi-dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist/
+
   announce:
     needs:
       - plan
@@ -532,7 +599,7 @@ jobs:
     # still allowing individual publish jobs to skip themselves (for prereleases).
     # "host" however must run to completion, no skipping allowed!
     if: ${{ always() && needs.host.result == 'success' && (needs.publish-cargo.result == 'success' || needs.publish-cargo.result == 'skipped') && (needs.publish-winget.result == 'success' || needs.publish-winget.result == 'skipped') && (needs.publish-homebrew.result == 'success' || needs.publish-homebrew.result == 'skipped') && (needs.publish-aur.result == 'success' || needs.publish-aur.result == 'skipped') }}
-    runs-on: "ubuntu-24.04"
+    runs-on: "ubuntu-26.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:

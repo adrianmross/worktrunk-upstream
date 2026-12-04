@@ -586,7 +586,7 @@ fn load_config_file(
 ///
 /// # Commit generation configuration
 /// [commit.generation]
-/// command = "llm -m claude-haiku-4.5"  # Shell command for generating commit messages
+/// command = "MAX_THINKING_TOKENS=0 claude -p --model=haiku"  # Shell command for generating commit messages
 ///
 /// # Per-project configuration
 /// [projects."github.com/user/repo"]
@@ -602,8 +602,8 @@ fn load_config_file(
 /// `__` separator for nested fields (e.g., `WORKTRUNK_COMMIT__GENERATION__COMMAND`).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UserConfig {
-    /// Per-project configuration (approved commands, etc.)
-    /// Uses BTreeMap for deterministic serialization order and better diff readability
+    /// Per-project overrides, keyed by project identifier (`host/owner/repo`) or a `*` pattern.
+    // BTreeMap keeps serialization order deterministic, so diffs stay readable.
     #[serde(default)]
     pub projects: std::collections::BTreeMap<String, UserProjectOverrides>,
 
@@ -681,13 +681,15 @@ pub struct UserConfig {
 }
 
 impl UserConfig {
-    /// Load configuration from system config, user config, and environment variables.
+    /// Load configuration from system config, user config, environment variables,
+    /// and `--config-set` overrides.
     ///
     /// Configuration is loaded in the following order (later sources override earlier ones):
     /// 1. Default values
     /// 2. System config (organization-wide defaults)
     /// 3. User config file (personal preferences)
     /// 4. Environment variables (WORKTRUNK_*)
+    /// 5. CLI `--config-set` overrides
     pub fn load() -> Result<Self, ConfigError> {
         Self::load_with_cause().map_err(ConfigError::Load)
     }

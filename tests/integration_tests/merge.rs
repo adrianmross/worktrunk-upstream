@@ -241,6 +241,29 @@ fn test_merge_preserves_locked_worktree_no_reason(merge_scenario: (TestRepo, Pat
     );
 }
 
+/// Merging from a linked worktree that holds the default branch into another
+/// branch: the default branch's worktree is never removed, so the merge
+/// preserves it like the other blocking conditions instead of failing after
+/// the merge already landed.
+#[rstest]
+fn test_merge_preserves_default_branch_worktree(mut repo_with_alternate_primary: TestRepo) {
+    let repo = &mut repo_with_alternate_primary;
+    let main_wt = repo.root_path().parent().unwrap().join("repo.main-wt");
+    repo.commit_in_worktree(&main_wt, "main.txt", "main content", "Add main file");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        repo,
+        "merge",
+        &["develop"],
+        Some(&main_wt)
+    ));
+
+    assert!(
+        main_wt.exists(),
+        "the default branch's worktree must survive merge"
+    );
+}
+
 #[rstest]
 fn test_merge_already_on_target(repo: TestRepo) {
     // Already on main branch (repo root)
@@ -3890,6 +3913,70 @@ squash-template = """
     ));
 }
 
+/// `{{ repo }}` in the commit and squash prompts is the repository's name, as
+/// it is for hooks and the worktree-path template, not the name of whichever
+/// worktree the command runs in. The prompts used to read the current
+/// worktree's folder, so from a linked worktree at `repo.feature` they said
+/// `repo.feature` where a hook in the same worktree said `repo`.
+#[rstest]
+fn test_prompt_repo_names_the_repository_from_a_linked_worktree(mut repo: TestRepo) {
+    let feature_wt = repo.add_worktree("feature");
+    repo.commit_in_worktree(&feature_wt, "a.txt", "a\n", "Add a");
+    repo.commit_in_worktree(&feature_wt, "b.txt", "b\n", "Add b");
+    fs::write(feature_wt.join("staged.txt"), "staged\n").unwrap();
+    repo.git_command()
+        .args(["add", "staged.txt"])
+        .current_dir(&feature_wt)
+        .run()
+        .unwrap();
+
+    let repo_name = repo.root_path().file_name().unwrap().to_str().unwrap();
+    let worktree_name = feature_wt.file_name().unwrap().to_str().unwrap();
+    assert_ne!(repo_name, worktree_name);
+
+    // Captures live under `.git/`, which no diff `wt` builds ever reads.
+    let capture = repo.root_path().join(".git").join("squash-prompt");
+    let target = capture.to_slash_lossy().replace('\\', r"\\");
+    repo.write_test_config(&format!(
+        r#"
+[commit.generation]
+command = "cat > '{target}'; echo summary"
+template = "repo={{{{ repo }}}}"
+squash-template = "repo={{{{ repo }}}}"
+"#
+    ));
+
+    let expected = format!("repo={repo_name}");
+    for args in [
+        &["commit", "--show-prompt"][..],
+        &["squash", "--show-prompt"],
+        &["squash", "--dry-run", "--yes"],
+    ] {
+        let output = make_snapshot_cmd(&repo, "step", args, Some(&feature_wt))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let prompt = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            prompt.lines().any(|line| line == expected),
+            "{args:?}: {prompt}"
+        );
+    }
+
+    // A real squash renders the prompt in `handle_squash_in`, separately from
+    // the previews above.
+    let output = make_snapshot_cmd(
+        &repo,
+        "step",
+        &["squash", "--yes", "--no-hooks"],
+        Some(&feature_wt),
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&capture).unwrap().trim(), expected);
+}
+
 /// A custom squash template that references the retired `commits` variable
 /// still renders, even though the prompt renderer no longer supplies that name:
 /// the config-deprecation layer rewrites it to `commit_details` on load, warns
@@ -3964,7 +4051,9 @@ command = "cat >/dev/null && echo 'feat: add new_file'"
 /// `--dry-run` should mirror `--stage` against a temp index so the prompt reflects what a
 /// real run would send the LLM — including untracked files that aren't yet in the index.
 #[rstest]
-fn test_step_commit_dry_run_stages_untracked(repo: TestRepo) {
+#[case::default(false)]
+#[case::glob_pathspecs(true)]
+fn test_step_commit_dry_run_stages_untracked(repo: TestRepo, #[case] glob_pathspecs: bool) {
     // Untracked, never `git add`'d. Default --stage=all would pick this up at commit time.
     fs::write(repo.root_path().join("untracked.txt"), "untracked content")
         .expect("Failed to write file");
@@ -3979,6 +4068,7 @@ command = "cat >/dev/null && echo 'feat: add untracked'"
         // The worktree-root case exercises the empty relative path in the
         // temporary-index exclusion.
         .env("TMPDIR", repo.root_path())
+        .env("GIT_GLOB_PATHSPECS", if glob_pathspecs { "1" } else { "0" })
         .output()
         .expect("wt step commit --dry-run failed");
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -4348,6 +4438,37 @@ fn test_step_commit_show_prompt_branch_previews_target_worktree(mut repo: TestRe
     assert!(
         stdout.contains("feature_only.txt") && stdout.contains("Branch: feature"),
         "the preview must describe the target worktree; got:\n{stdout}"
+    );
+}
+
+/// Run from a Git hook or a `!wt` alias, `wt` inherits `GIT_DIR` and
+/// `GIT_INDEX_FILE` naming the invoking worktree. The staged diff of the
+/// `--branch` worktree must still read that worktree's index and HEAD.
+#[rstest]
+fn test_step_commit_show_prompt_branch_ignores_inherited_git_context(mut repo: TestRepo) {
+    let feature_wt = repo.add_worktree("feature");
+    fs::write(feature_wt.join("feature_only.txt"), "line one\n").unwrap();
+    repo.run_git_in(&feature_wt, &["add", "feature_only.txt"]);
+    fs::write(repo.root_path().join("caller_only.txt"), "caller\n").unwrap();
+    repo.run_git(&["add", "caller_only.txt"]);
+
+    let git_dir = repo.root_path().join(".git");
+    let output = make_snapshot_cmd(
+        &repo,
+        "step",
+        &["commit", "--show-prompt", "--branch", "feature"],
+        None,
+    )
+    .env("GIT_DIR", &git_dir)
+    .env("GIT_WORK_TREE", repo.root_path())
+    .env("GIT_INDEX_FILE", git_dir.join("index"))
+    .output()
+    .expect("wt step commit --show-prompt --branch failed to spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains("feature_only.txt") && !stdout.contains("caller_only.txt"),
+        "the preview must diff the target worktree's index; got:\n{stdout}"
     );
 }
 

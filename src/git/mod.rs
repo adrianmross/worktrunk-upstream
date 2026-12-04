@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-fn git_path_from_bytes(bytes: &[u8]) -> std::io::Result<PathBuf> {
+/// Decode a Git path without losing non-UTF-8 bytes on Unix.
+pub fn git_path_from_bytes(bytes: &[u8]) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -126,6 +127,8 @@ pub use error::{
     // CLI context for enriching switch suggestions in error hints
     SwitchSuggestionCtx,
     WorktrunkError,
+    // Add a retry-command hint to a --no-hooks-hinted hook failure
+    add_hook_retry_hint,
     // Wrap a HookCommandFailed-bearing error with a --no-hooks hint
     add_hook_skip_hint,
     // Shared phrasing for an unmerged index ("1 path with unresolved conflicts")
@@ -134,7 +137,7 @@ pub use error::{
     // Render a single error via Diagnostic if it implements one
     try_render_diagnostic,
 };
-pub use parse::{parse_porcelain_z, parse_untracked_files};
+pub use parse::{parse_porcelain_z, parse_untracked_files, porcelain_entries_z};
 pub use recover::{current_or_recover, cwd_removed_hint};
 pub use remove::{
     BranchDeletionMode, BranchDeletionOutcome, BranchDeletionResult, RemovalOutput, RemoveOptions,

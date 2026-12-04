@@ -93,9 +93,8 @@ pub struct ProjectCommitGenerationConfig {
 
 /// Project-level forge configuration.
 ///
-/// Names the forge explicitly, for a remote whose hostname carries no forge
-/// name for [`ForgeKind::from_host`](crate::git::ForgeKind::from_host) to read
-/// (a Forgejo instance at `forge.example.com`, a company git server).
+/// Names the forge explicitly, for a remote whose hostname doesn't name its
+/// forge (a Forgejo instance at `forge.example.com`, a company git server).
 ///
 /// # Example
 ///
@@ -122,13 +121,6 @@ pub struct ProjectForgeConfig {
     /// setups, this is not needed.
     #[serde(default)]
     pub hostname: Option<String>,
-}
-
-impl ProjectListConfig {
-    /// Returns true if any list configuration is set.
-    pub fn is_configured(&self) -> bool {
-        self.url.is_some()
-    }
 }
 
 impl ProjectConfig {
@@ -223,9 +215,9 @@ pub struct ProjectConfig {
 
     /// Command aliases for `wt <name>`.
     ///
-    /// Each alias maps a name to a [`CommandConfig`] — a string for a single
-    /// command, a named table (`[aliases.NAME]`) for concurrent commands, or
-    /// `[[aliases.NAME]]` blocks for sequential pipeline steps. All hook
+    /// Each alias is a string for a single command, a named table
+    /// (`[aliases.NAME]`) for concurrent commands, or `[[aliases.NAME]]`
+    /// blocks for sequential pipeline steps. All hook
     /// template variables are available (e.g., `{{ branch }}`,
     /// `{{ worktree_path }}`).
     ///
@@ -250,7 +242,7 @@ impl ProjectConfig {
     /// via [`crate::git::Repository::warn_if_project_config_unloadable`]) can
     /// split the file it names from the parser's complaint.
     pub fn load(repo: &crate::git::Repository, write_hints: bool) -> anyhow::Result<Option<Self>> {
-        let (contents, config_path) = match repo
+        let (contents, config_path, on_disk) = match repo
             .project_config_path()
             .map_err(|e| ConfigError::Message(format!("Failed to get config path: {}", e)))?
         {
@@ -263,7 +255,7 @@ impl ProjectConfig {
                         crate::path::format_path_for_display(&path)
                     ))
                 })?;
-                (contents, path)
+                (contents, path, true)
             }
             // No config resolved on disk. In a bare layout with the default
             // branch checked out in no worktree, the parked primary worktree's
@@ -272,20 +264,21 @@ impl ProjectConfig {
             // config and every project hook (#3461). `config_path` is then a
             // display-only revision spec, used only for diagnostics.
             _ => match repo.default_branch_project_config_content() {
-                Some((contents, display_path)) => (contents, display_path),
+                Some((contents, display_path)) => (contents, display_path, false),
                 None => return Ok(None),
             },
         };
 
         // Check for deprecated patterns. They are actionable only from the main
-        // worktree, where `wt config update` rewrites the file.
+        // worktree, where `wt config update` rewrites the file — and only when
+        // there is a file: the object-store copy above has none to rewrite.
         // emit_inline_warnings=true: print per-kind warnings inline during config load
-        let is_main_worktree = !repo.current_worktree().is_linked().unwrap_or(true);
+        let actionable = on_disk && !repo.current_worktree().is_linked().unwrap_or(true);
         let repo_for_hints = if write_hints { Some(repo) } else { None };
         let migrated = super::deprecation::check_and_migrate(
             &config_path,
             &contents,
-            is_main_worktree,
+            actionable,
             super::ConfigFileKind::Project,
             repo_for_hints,
             true, // emit_inline_warnings
@@ -295,10 +288,10 @@ impl ProjectConfig {
 
         // Warn about unknown fields, from every worktree. Unlike the
         // deprecation channel above — whose message points at `wt config
-        // update`, which needs the primary worktree — this one just reports
+        // update`, which needs the main worktree — this one just reports
         // that a key is being ignored, and its fix (edit the tracked file, or
         // move the key to user config) is available from any worktree. Gating
-        // it on the primary hid it from the commands the keys govern: `wt
+        // it on the main worktree hid it from the commands the keys govern: `wt
         // merge` runs from the feature worktree, so a project `[merge]`
         // section was silently dropped with nothing said (#4144).
         //
@@ -378,7 +371,6 @@ url = "http://localhost:{{ branch | hash_port }}"
             config.list.url.as_deref(),
             Some("http://localhost:{{ branch | hash_port }}")
         );
-        assert!(config.list.is_configured());
     }
 
     #[test]
@@ -388,7 +380,6 @@ url = "http://localhost:{{ branch | hash_port }}"
 "#;
         let config: ProjectConfig = toml::from_str(contents).unwrap();
         assert!(config.list.url.is_none());
-        assert!(!config.list.is_configured());
     }
 
     #[test]

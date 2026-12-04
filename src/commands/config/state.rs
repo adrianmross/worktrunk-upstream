@@ -25,7 +25,7 @@
 //! (`handle_cache_get`) and dropped by `wt config state cache clear`
 //! (`handle_cache_clear`), which needs no prompt:
 //!
-//! - Previous branch (git config `worktrunk.history`, with `worktrunk.history-path`)
+//! - Previous branch (`.git/wt/switch-history.json`)
 //! - CI status cache (`.git/wt/cache/ci-status/`, plus the PR-number width
 //!   ratchet in `.git/wt/cache/pr-number/`)
 //! - Summary cache (`.git/wt/cache/summary/`)
@@ -33,6 +33,7 @@
 //!   — one user-facing category covering every SHA-keyed disk cache, even
 //!   when implementation lives in different modules (`sha_cache` for parsed
 //!   results, `commands::picker::preview_cache` for rendered previews)
+//! - Status explanations (`.git/wt/cache/status-explanations/shown.json`)
 //! - Hints (git config `worktrunk.hints.*`)
 //!
 //! Each category has a `clear_*_reported` helper that clears it and prints its
@@ -92,6 +93,7 @@ use crate::output::prompt::{PromptResponse, prompt_yes_no_preview};
 use worktrunk::utils::epoch_now;
 
 use super::super::list::ci_status::{CachedCiStatus, CiBranchName, MaxPrNumber};
+use super::super::list::{ShownExplanations, status_explanations_path};
 use crate::display::format_relative_time_short;
 use crate::help_pager::show_help_in_pager;
 use crate::summary::CachedSummary;
@@ -141,6 +143,7 @@ fn is_command_log_file(name: &str) -> bool {
 
 /// A hook-output log file discovered by walking the per-branch subtree.
 struct HookOutputEntry {
+    path: PathBuf,
     /// Path relative to `wt_logs_dir()`, used for display and JSON output.
     /// Always forward-slashed for cross-platform stability.
     relative_display: String,
@@ -188,6 +191,7 @@ fn walk_branch_dir(
             let relative = path.strip_prefix(log_dir).unwrap_or(&path);
             out.push(HookOutputEntry {
                 relative_display: relative.to_slash_lossy().into_owned(),
+                path,
                 metadata,
             });
         }
@@ -351,8 +355,7 @@ struct LogRow {
     /// Path relative to `wt_logs_dir()` (forward-slashed), for compact display.
     /// For top-level shared files this is just the filename.
     display_name: String,
-    /// Absolute path (forward-slashed), for consumers that want to open the file directly.
-    path: String,
+    path: PathBuf,
     size: u64,
     modified_at: Option<u64>,
     /// Structured hook-output segments — present for entries under branch subtrees,
@@ -382,7 +385,7 @@ impl LogRow {
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "file": self.display_name,
-            "path": self.path,
+            "path": self.path.to_slash_lossy(),
             "size": self.size,
             "modified_at": self.modified_at,
         })
@@ -396,6 +399,10 @@ impl LogRow {
             let map = obj.as_object_mut().expect("json! produced an object");
             let branch = branch_by_dir.get(&s.branch_dir).cloned().flatten();
             map.insert("branch".into(), branch.into());
+            map.insert(
+                "head".into(),
+                crate::commands::process::read_log_head(&self.path).into(),
+            );
             map.insert("source".into(), s.source.clone().into());
             map.insert(
                 "hook_type".into(),
@@ -412,7 +419,7 @@ impl LogRow {
 /// Build a `LogRow` for a top-level shared file.
 fn top_level_log_row(entry: &std::fs::DirEntry) -> LogRow {
     let name = entry.file_name().to_string_lossy().into_owned();
-    let path = entry.path().to_slash_lossy().into_owned();
+    let path = entry.path();
     let meta = entry.metadata().ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified_at = meta
@@ -429,7 +436,7 @@ fn top_level_log_row(entry: &std::fs::DirEntry) -> LogRow {
 }
 
 /// Build a `LogRow` for a hook-output file (display uses relative path).
-fn hook_output_log_row(log_dir: &Path, entry: &HookOutputEntry) -> LogRow {
+fn hook_output_log_row(entry: &HookOutputEntry) -> LogRow {
     let size = entry.metadata.len();
     let modified_at = entry
         .metadata
@@ -437,13 +444,9 @@ fn hook_output_log_row(log_dir: &Path, entry: &HookOutputEntry) -> LogRow {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
-    let path = log_dir
-        .join(&entry.relative_display)
-        .to_slash_lossy()
-        .into_owned();
     LogRow {
         display_name: entry.relative_display.clone(),
-        path,
+        path: entry.path.clone(),
         size,
         modified_at,
         hook_structure: parse_hook_structure(&entry.relative_display),
@@ -517,7 +520,7 @@ fn partition_log_files_json(
     // Hook output comes from walking the branch subtrees.
     let hook_rows: Vec<LogRow> = walk_hook_output_files(&log_dir)?
         .iter()
-        .map(|e| hook_output_log_row(&log_dir, e))
+        .map(hook_output_log_row)
         .collect();
     let branch_by_dir = branch_by_log_dir(repo)?;
 
@@ -633,7 +636,7 @@ fn render_hook_output_section(out: &mut String, repo: &Repository) -> anyhow::Re
 
     let rows: Vec<LogRow> = walk_hook_output_files(&log_dir)?
         .iter()
-        .map(|e| hook_output_log_row(&log_dir, e))
+        .map(hook_output_log_row)
         .collect();
     render_log_table(out, &rows)?;
     Ok(())
@@ -655,8 +658,8 @@ pub(super) fn render_all_log_sections(out: &mut String, repo: &Repository) -> an
 ///
 /// JSON output emits three arrays keyed by category, each entry carrying
 /// `file`, `path`, `size`, and `modified_at`. Hook-output entries additionally
-/// expose `branch`, `source`, `hook_type`, and `name` so consumers can filter
-/// with `jq` rather than parsing the slash-delimited `file` path.
+/// expose `branch`, `head`, `source`, `hook_type`, and `name`.
+/// `head` is the recorded starting commit OID, or `null` if no OID was recorded.
 pub fn handle_logs_list(format: SwitchFormat) -> anyhow::Result<()> {
     let repo = Repository::current()?;
 
@@ -859,7 +862,7 @@ pub fn handle_state_get(
         }
         _ => {
             anyhow::bail!(
-                "Unknown key: {key}. Valid keys: default-branch, previous-branch, ci-status, marker, logs"
+                "Unknown key: {key}. Valid keys: default-branch, previous-branch, ci-status, marker"
             )
         }
     }
@@ -887,7 +890,7 @@ pub fn handle_state_set(key: &str, value: String, branch: Option<String>) -> any
     let repo = match Repository::current() {
         Ok(repo) => repo,
         Err(err) if key == "marker" && is_missing_repository_error(&err) => {
-            // The Claude Code / Codex / Gemini marker hooks call `marker set`
+            // The Codex / OpenCode / Pi / oh-my-pi marker hooks call `marker set`
             // unconditionally on every turn (`UserPromptSubmit`, `Stop`, …),
             // regardless of whether the session's directory is inside a git
             // repository. Before this, a session started outside a repo made
@@ -1086,6 +1089,7 @@ pub fn handle_state_clear_all(yes: bool) -> anyhow::Result<()> {
     cleared_any |= clear_ci_status_reported(&repo)?;
     cleared_any |= clear_summary_reported(&repo)?;
     cleared_any |= clear_git_commands_reported(&repo)?;
+    cleared_any |= clear_status_explanations_reported(&repo)?;
     cleared_any |= clear_vars_reported(&repo)?;
     cleared_any |= clear_logs_reported(&repo)?;
     cleared_any |= clear_hints_reported(&repo)?;
@@ -1112,6 +1116,7 @@ pub fn handle_cache_clear() -> anyhow::Result<()> {
     cleared_any |= clear_ci_status_reported(&repo)?;
     cleared_any |= clear_summary_reported(&repo)?;
     cleared_any |= clear_git_commands_reported(&repo)?;
+    cleared_any |= clear_status_explanations_reported(&repo)?;
     cleared_any |= clear_hints_reported(&repo)?;
 
     if !cleared_any {
@@ -1192,6 +1197,16 @@ fn clear_git_commands_reported(repo: &Repository) -> anyhow::Result<bool> {
         sha_cache::clear_all(repo)? + preview_cache::clear_all(repo)?,
         "git commands cache entry",
         "git commands cache entries",
+    ))
+}
+
+fn clear_status_explanations_reported(repo: &Repository) -> anyhow::Result<bool> {
+    Ok(report_cleared_count(
+        usize::from(worktrunk::cache::clear_one(&status_explanations_path(
+            repo,
+        ))?),
+        "status explanation cache entry",
+        "status explanation cache entries",
     ))
 }
 
@@ -1307,7 +1322,7 @@ fn handle_state_show_json(repo: &Repository) -> anyhow::Result<()> {
         })
         .collect();
 
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "default_branch": default_branch,
         "remote_head_branch": remote_head_branch,
         "previous_branch": previous_branch,
@@ -1323,6 +1338,9 @@ fn handle_state_show_json(repo: &Repository) -> anyhow::Result<()> {
         "hints": hints,
         "trash": trash,
     });
+    if let Some(shown) = status_explanations(repo) {
+        output["status_explanations"] = serde_json::json!(shown);
+    }
 
     print_json(&output)?;
     Ok(())
@@ -1417,6 +1435,7 @@ fn handle_state_show_table(repo: &Repository) -> anyhow::Result<()> {
     // Show git commands cache summary
     render_git_commands_section(&mut out, repo)?;
     writeln!(out)?;
+    render_status_explanations_section(&mut out, repo)?;
 
     // Show hints
     render_hints_section(&mut out, repo)?;
@@ -1486,6 +1505,7 @@ fn handle_cache_get_table(repo: &Repository) -> anyhow::Result<()> {
     writeln!(out)?;
     render_git_commands_section(&mut out, repo)?;
     writeln!(out)?;
+    render_status_explanations_section(&mut out, repo)?;
     render_hints_section(&mut out, repo)?;
 
     show_help_in_pager(&out, true)?;
@@ -1494,7 +1514,7 @@ fn handle_cache_get_table(repo: &Repository) -> anyhow::Result<()> {
 }
 
 fn handle_cache_get_json(repo: &Repository) -> anyhow::Result<()> {
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "previous_branch": repo.switch_previous(),
         "ci_status": ci_status_json(repo),
         "max_pr_number": MaxPrNumber::read(repo),
@@ -1502,6 +1522,9 @@ fn handle_cache_get_json(repo: &Repository) -> anyhow::Result<()> {
         "git_commands_cache": sha_cache::count_all(repo) + preview_cache::count_all(repo),
         "hints": repo.list_shown_hints(),
     });
+    if let Some(shown) = status_explanations(repo) {
+        output["status_explanations"] = serde_json::json!(shown);
+    }
 
     print_json(&output)?;
     Ok(())
@@ -1603,6 +1626,29 @@ fn render_git_commands_section(out: &mut String, repo: &Repository) -> anyhow::R
     Ok(())
 }
 
+fn status_explanations(repo: &Repository) -> Option<ShownExplanations> {
+    worktrunk::cache::read_json(&status_explanations_path(repo))
+}
+
+fn render_status_explanations_section(out: &mut String, repo: &Repository) -> anyhow::Result<()> {
+    if let Some(shown) = status_explanations(repo) {
+        writeln!(out, "{}", format_heading("STATUS EXPLANATIONS", None))?;
+        let count = shown.len();
+        let label = if count == 1 {
+            "explanation"
+        } else {
+            "explanations"
+        };
+        writeln!(
+            out,
+            "{}",
+            format_with_gutter(&format!("{count} {label} shown"), None)
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn render_hints_section(out: &mut String, repo: &Repository) -> anyhow::Result<()> {
     writeln!(out, "{}", format_heading("HINTS", None))?;
     let hints = repo.list_shown_hints();
@@ -1653,13 +1699,26 @@ fn summaries_json(repo: &Repository) -> Vec<serde_json::Value> {
 
 // ==================== Vars Operations ====================
 
-/// Validate a vars key name: letters, digits, and hyphens only.
+/// Validate a vars key name: a lowercase letter, then lowercase letters,
+/// digits, and hyphens.
+///
+/// The key is a git config variable name, which git requires to start with a
+/// letter and stores lowercased. An uppercase key would read back from
+/// `vars_entries` under a different name than the user set, so
+/// `{{ vars.Ticket }}` would render empty.
 fn validate_vars_key(key: &str) -> anyhow::Result<()> {
     if key.is_empty() {
         anyhow::bail!("Key cannot be empty");
     }
-    if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        anyhow::bail!("Invalid key {key:?}: keys must contain only letters, digits, and hyphens");
+    let starts_with_letter = key.starts_with(|c: char| c.is_ascii_lowercase());
+    if !starts_with_letter
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        anyhow::bail!(
+            "Invalid key {key:?}: keys must start with a lowercase letter and contain only lowercase letters, digits, and hyphens"
+        );
     }
     Ok(())
 }

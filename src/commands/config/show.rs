@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context;
 use color_print::cformat;
@@ -73,7 +73,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     render_shell_status(&mut show_output)?;
 
     // Render Claude Code status (only when claude CLI is available)
-    if is_claude_available() {
+    if super::plugins::is_claude_available() {
         show_output.push('\n');
         render_claude_code_status(&mut show_output)?;
     }
@@ -96,7 +96,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     }
 
     // Render oh-my-pi status (only when the oh-my-pi CLI is available)
-    if is_omp_available() {
+    if super::omp::is_omp_available() {
         show_output.push('\n');
         show_output.push_str(&file_plugin_status(
             "OH-MY-PI",
@@ -107,7 +107,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     }
 
     // Render Pi status (only when the Pi CLI is available)
-    if is_pi_available() {
+    if super::pi::is_pi_available() {
         show_output.push('\n');
         show_output.push_str(&file_plugin_status(
             "PI",
@@ -117,10 +117,10 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
         ));
     }
 
-    // Render Gemini status (only when gemini CLI is available)
-    if is_gemini_available() {
+    // Render Antigravity status (only when agy CLI is available)
+    if super::antigravity::is_antigravity_available() {
         show_output.push('\n');
-        render_gemini_status(&mut show_output)?;
+        render_antigravity_status(&mut show_output)?;
     }
 
     // Run full diagnostic checks if requested (includes slow network calls)
@@ -318,15 +318,6 @@ fn parse_project_config_json(
 
 // ==================== Helper Functions ====================
 
-/// Check if Claude Code CLI is available
-pub(super) fn is_claude_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_CLAUDE_INSTALLED") {
-        return val == "1";
-    }
-    which::which("claude").is_ok()
-}
-
 /// Check if Codex CLI is available
 pub(super) fn is_codex_available() -> bool {
     // Allow tests to override detection
@@ -334,66 +325,6 @@ pub(super) fn is_codex_available() -> bool {
         return val == "1";
     }
     which::which("codex").is_ok()
-}
-
-/// Get the Claude Code config directory.
-///
-/// This locates `settings.json`, the one Claude Code file wt reads. It reads
-/// that file because it writes it: `install-statusline` merges the
-/// `statusLine` key in, and Claude Code has no command that reports the
-/// setting back. Everything else wt wants to know about a harness it asks the
-/// harness (see [`super::harness_listing`]).
-///
-/// Honors `CLAUDE_CONFIG_DIR`, which Claude Code uses to relocate its config
-/// away from the default `~/.claude`. A leading `~` in the value is expanded
-/// against the home directory; the shell normally expands it before the
-/// variable is set, so a literal `~` only reaches us when the variable is set
-/// in a non-shell context.
-pub(super) fn claude_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        if dir == "~" {
-            return worktrunk::path::home_dir();
-        }
-        if let Ok(rest) = Path::new(&dir).strip_prefix("~") {
-            return worktrunk::path::home_dir().map(|home| home.join(rest));
-        }
-        return Some(PathBuf::from(dir));
-    }
-    // Claude Code defaults to os.homedir(): USERPROFILE on Windows, not HOME.
-    worktrunk::path::home_dir().map(|home| home.join(".claude"))
-}
-
-/// Whether Claude Code's statusline runs worktrunk's.
-///
-/// The question is which subcommand the configured command invokes, so it's
-/// asked of the adjacent tokens `list statusline` — the binary answers the
-/// same whether it's `wt`, `git-wt`, or an absolute path. Matching on the
-/// binary alone accepted any command that merely spelled `wt ` somewhere
-/// (`newt status`), which reported a foreign statusline as worktrunk's and
-/// left `install-statusline` refusing to install.
-pub(super) fn is_statusline_configured() -> bool {
-    let Some(config_dir) = claude_config_dir() else {
-        return false;
-    };
-
-    let settings_file = config_dir.join("settings.json");
-    let Ok(content) = std::fs::read_to_string(&settings_file) else {
-        return false;
-    };
-
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return false;
-    };
-
-    json.get("statusLine")
-        .and_then(|s| s.get("command"))
-        .and_then(|c| c.as_str())
-        .is_some_and(|cmd| {
-            let tokens: Vec<&str> = cmd.split_whitespace().collect();
-            tokens.windows(2).any(|pair| pair == ["list", "statusline"])
-        })
 }
 
 // ==================== Render Functions ====================
@@ -432,7 +363,7 @@ fn render_claude_code_status(out: &mut String) -> anyhow::Result<()> {
     }
 
     // Statusline status
-    let statusline_configured = is_statusline_configured();
+    let statusline_configured = super::plugins::is_statusline_configured();
     if statusline_configured {
         writeln!(out, "{}", info_message("Statusline configured"))?;
     } else {
@@ -476,22 +407,6 @@ fn is_opencode_available() -> bool {
     which::which("opencode").is_ok()
 }
 
-/// Check if the Pi coding agent CLI is available.
-pub(super) fn is_pi_available() -> bool {
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_PI_INSTALLED") {
-        return val == "1";
-    }
-    which::which("pi").is_ok()
-}
-
-/// Check if the oh-my-pi coding agent CLI is available.
-pub(super) fn is_omp_available() -> bool {
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_OMP_INSTALLED") {
-        return val == "1";
-    }
-    which::which("omp").is_ok()
-}
-
 /// The section for a plugin the installer writes as a plain file: a heading,
 /// then neutral state and, when needed, separate installation/update advice.
 /// Includes the trailing newline the caller would add.
@@ -523,44 +438,21 @@ fn file_plugin_status(
     format!("{}\n{status}\n", format_heading(heading, None))
 }
 
-/// Check if Gemini CLI is available
-fn is_gemini_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_GEMINI_INSTALLED") {
-        return val == "1";
-    }
-    which::which("gemini").is_ok()
-}
+/// Render ANTIGRAVITY section (plugin status).
+/// Caller must check `is_antigravity_available()` first.
+fn render_antigravity_status(out: &mut String) -> anyhow::Result<()> {
+    writeln!(out, "{}", format_heading("ANTIGRAVITY", None))?;
 
-/// Whether Gemini CLI lists the worktrunk extension, or `None` where its
-/// answer cannot be read.
-///
-/// `gemini extensions list -o json` prints a bare array of extension objects
-/// carrying the `name` the install was made under. The question goes to
-/// Gemini for the reason [`super::harness_listing`] gives: the alternative is
-/// reading `~/.gemini/extensions/`, whose layout is Gemini's to change, and a
-/// layout that changed would read here as an extension that was never
-/// installed.
-fn is_gemini_extension_installed() -> Option<bool> {
-    let listed = super::harness_listing("gemini", &["extensions", "list", "-o", "json"])?;
-    super::listing_names(listed.as_array()?, "name", "worktrunk")
-}
-
-/// Render GEMINI CLI section (extension status).
-/// Caller must check `is_gemini_available()` first.
-fn render_gemini_status(out: &mut String) -> anyhow::Result<()> {
-    writeln!(out, "{}", format_heading("GEMINI CLI", None))?;
-
-    if is_gemini_extension_installed() == Some(true) {
-        writeln!(out, "{}", info_message("Extension installed"))?;
+    if super::antigravity::is_plugin_installed() == Some(true) {
+        writeln!(out, "{}", info_message("Plugin installed"))?;
     } else {
         writeln!(
             out,
             "{}",
             state_with_advice(
-                "Extension not installed",
+                "Plugin not installed",
                 Some(cformat!(
-                    "To install, run <underline>gemini extensions install https://github.com/max-sixty/worktrunk</>"
+                    "To install, run <underline>wt config plugins antigravity install</>"
                 ))
             )
         )?;
@@ -985,7 +877,7 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
 
     // Match ProjectConfig::load's on-disk then object-store source order.
     let on_disk = repo.project_config_path()?;
-    let (config_path, contents) = match &on_disk {
+    let (config_path, contents, from_object_store) = match &on_disk {
         Some(path) if path.exists() => {
             let source = format!("@ {}", format_path_for_display(path));
             write_heading_and_identifier(out, repo, &source)?;
@@ -996,13 +888,13 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
                     return Ok(true);
                 }
             };
-            (path.clone(), contents)
+            (path.clone(), contents, false)
         }
         _ => match repo.default_branch_project_config_content() {
             Some((object_store_contents, spec)) => {
                 let source = format!("@ {} (from object store)", spec.to_string_lossy());
                 write_heading_and_identifier(out, repo, &source)?;
-                (spec, object_store_contents)
+                (spec, object_store_contents, true)
             }
             None => {
                 let Some(path) = on_disk else {
@@ -1040,9 +932,27 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
     ) {
         Ok(result) => {
             if let Some(info) = result.info {
-                out.push_str(&worktrunk::config::format_deprecation_details(
-                    &info, &contents,
-                ));
+                if from_object_store {
+                    // No file on disk for `wt config update` to rewrite: the
+                    // fix is a commit to the default branch's copy.
+                    out.push_str(&worktrunk::config::format_deprecation_warnings(&info));
+                    let branch = repo.default_branch().unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        hint_message(cformat!(
+                            "To apply these updates, commit them to <underline>.config/wt.toml</> on <underline>{branch}</>"
+                        ))
+                    );
+                    let migrated = worktrunk::config::compute_migrated_content(&contents);
+                    out.push_str(&worktrunk::config::format_migration_diff_block(
+                        &contents, &migrated, "wt.toml",
+                    ));
+                } else {
+                    out.push_str(&worktrunk::config::format_deprecation_details(
+                        &info, &contents,
+                    ));
+                }
                 true
             } else {
                 false
@@ -1601,8 +1511,7 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
                     out,
                     "{}",
                     hint_message(cformat!(
-                        "Note: <bold>{cmd}.exe</> creates shell function <bold>{cmd}</>. \
-                         Aliases should use <underline>{cmd}</>, not <underline>{cmd}.exe</>"
+                        "Note: <bold>{cmd}.exe</> creates shell function <bold>{cmd}</>. Aliases should use <underline>{cmd}</>, not <underline>{cmd}.exe</>"
                     ))
                 )?;
             }

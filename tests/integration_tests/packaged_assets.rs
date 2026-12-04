@@ -3,8 +3,8 @@
 //! Several macros read a file from disk *when the crate compiles*, not at
 //! runtime:
 //!
-//! - `include_str!` / `include_bytes!` — embed `dev/*.example.toml`,
-//!   `dev/opencode-plugin.ts`, `gemini-extension.json`.
+//! - `include_str!` / `include_bytes!` — embed `dev/*.example.toml` and the
+//!   agent plugins under `dev/*.ts`.
 //! - askama's `#[template(path = "…")]` — a proc-macro that reads
 //!   `templates/*` from disk while expanding the derive.
 //!
@@ -171,7 +171,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 /// True if the `flake.nix` source filter would keep `asset`. The filter
 /// allowlists whole directories by infix (`/dev/`, `/templates/`) and a few
-/// root files by basename (`gemini-extension.json`). We map each asset to the
+/// individual files by basename (`imported-fixture`). We map each asset to the
 /// token the filter must mention: `/<top-dir>/` for a file in a subdirectory,
 /// or the bare basename for a root-level file.
 fn flake_covers(flake_nix: &str, asset: &str) -> bool {

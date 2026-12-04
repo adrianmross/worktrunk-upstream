@@ -16,7 +16,7 @@ use crate::output::print_json;
 
 use super::command_approval::approve_commit_template_append;
 use super::command_executor::FailureStrategy;
-use super::commit::{CommitOptions, HookGate};
+use super::commit::{CommitOptions, HookGate, PreApprovedGuidance};
 use super::context::CommandEnv;
 use super::flag_pair;
 use super::hook_plan::{ApprovedHookPlan, HookPlanBuilder, execute_planned_hook};
@@ -155,14 +155,15 @@ fn approve_merge_plan(
 }
 
 pub fn handle_merge(opts: MergeOptions<'_>) -> anyhow::Result<()> {
+    let invoking_repo = Repository::current()?;
     // Load config once, run LLM setup prompt if committing, then reuse config
     let mut config = UserConfig::load().context("Failed to load config")?;
-    if opts.flags.commit.unwrap_or(true) {
+    let merge_config = config.merge(invoking_repo.project_identifier().ok().as_ref());
+    if opts.flags.resolve(&merge_config).commit {
         // One-time LLM setup prompt (errors logged internally; don't block merge)
         let _ = crate::output::prompt_commit_generation(&mut config);
     }
 
-    let invoking_repo = Repository::current()?;
     let env = CommandEnv::for_selector(config, opts.branch.unwrap_or("@"))?;
     // Compare actual worktree identity, not whether a selector was supplied:
     // --branch @ and a path naming the current worktree retain normal cleanup.
@@ -304,8 +305,8 @@ fn merge_in(
     };
 
     // Quick check for command approval: will removal be attempted?
-    // The authoritative guard is prepare_merge_removal (shared with wt remove),
-    // but we need a lightweight answer here to decide whether to include
+    // The authoritative guards are in `finish_after_merge`, which shares
+    // `wt remove`'s checks, but we need a lightweight answer here to decide whether to include
     // pre-remove/post-remove hooks in the batch approval prompt.
     let on_target = current_branch == target_branch;
     let remove_requested = remove && !on_target;
@@ -392,7 +393,7 @@ fn merge_in(
     } else {
         None
     };
-    let guidance = super::step::PreApprovedGuidance::Resolved(project_append);
+    let guidance = PreApprovedGuidance::Resolved(project_append);
 
     // Only confirmed stages are reported on failure. In particular cleanup
     // stays unknown until finish_after_merge records its removal decision.

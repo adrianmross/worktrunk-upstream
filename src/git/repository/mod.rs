@@ -15,6 +15,8 @@
 //! - `diff.rs` - Diff, history, and commit operations
 //! - `config.rs` - Git config, hints, markers, and default branch detection
 //! - `integration.rs` - Integration detection (same commit, ancestor, trees match)
+//! - `ref_snapshot.rs` - `RefSnapshot`, a captured point-in-time view of ref state
+//! - `sha_cache.rs` - Persistent cache for SHA-keyed git command results
 //!
 //! # Caching
 //!
@@ -197,9 +199,6 @@ pub use worktrees::{StaleWorktreeWork, duplicated_branches};
 /// invalidated — but they survive across `Repository::current()` calls so a
 /// single eager [`Repository::prewarm`] in `main` warms every later instance.
 ///
-/// Wrapped in Arc to allow releasing the outer HashMap lock before accessing
-/// cached values, avoiding deadlocks when cached methods call each other.
-///
 /// # Cache access patterns
 ///
 /// Repo-wide values use `OnceCell::get_or_init` / `get_or_try_init` — single
@@ -300,14 +299,15 @@ pub(super) struct RepoCache {
     pub(super) commit_tree: DashMap<String, String>,
     /// In-memory merge-tree outcome cache: (a_sha, b_sha) -> outcome.
     /// `git merge-tree --write-tree` is the costliest op in `wt list`, and the
-    /// conflict probe (`has_merge_conflicts_by_sha`) and the integration probe
-    /// (`merge_integration_probe_by_sha` via `would_merge_add_to_target`) run
-    /// the identical `(target, branch)` merge per row for two different
-    /// answers. Their persistent caches (`merge-tree-conflicts` vs
-    /// `merge-add-probe`) are keyed separately, so a cold run would spawn the
-    /// subprocess twice; this front collapses both to one via the entry-lock
-    /// pattern (same as [`Self::merge_base`]). Keys are commit SHAs in call
-    /// order — see `Repository::merge_tree_outcome`.
+    /// conflict probe (`has_merge_conflicts_by_sha`), the integration probe
+    /// (`merge_integration_probe_by_sha` via `would_merge_add_to_target`) and
+    /// the `^…±` stats (`merge_add_diff_stats_by_sha`) run the identical
+    /// `(target, branch)` merge per row for three different answers. Their
+    /// persistent caches (`merge-tree-conflicts`, `merge-add-probe`,
+    /// `merge-add-stats`) are keyed separately, so a cold run would spawn the
+    /// subprocess once per caller; this front collapses them to one via the
+    /// entry-lock pattern (same as [`Self::merge_base`]). Keys are commit SHAs
+    /// in call order — see `Repository::merge_tree_outcome`.
     pub(super) merge_tree: DashMap<(String, String), integration::MergeTreeOutcome>,
     /// Effective remote URLs: remote_name -> effective URL (with `url.insteadOf` applied).
     /// Separate from `all_config` because `git remote get-url` applies
@@ -340,10 +340,18 @@ pub(super) struct RepoCache {
     /// `collect::collect` pass hits memory instead of respawning the
     /// subprocess on the critical path to skeleton.
     pub(super) worktrees: OnceCell<Vec<WorktreeInfo>>,
+    /// Canonical paths of the checkouts in [`Self::worktrees`] still on disk,
+    /// resolved once per inventory. Populated lazily via
+    /// [`Repository::worktree_nested_in`].
+    pub(super) checkout_paths: OnceCell<std::collections::BTreeSet<PathBuf>>,
     /// In-memory branch diff stats cache: (base_sha, head_sha) -> LineDiff.
     /// Sits in front of the persistent `sha_cache` to prevent parallel tasks
     /// from racing through the file-based cache for the same SHA pair.
     pub(super) diff_stats: DashMap<(String, String), LineDiff>,
+    /// In-memory merge-add stats cache: (target_sha, branch_sha) -> LineDiff.
+    /// Same front-over-disk role as [`Self::diff_stats`], for
+    /// [`Repository::merge_add_diff_stats_by_sha`].
+    pub(super) merge_add_stats: DashMap<(String, String), LineDiff>,
 
     // ========== Per-worktree values (keyed by path) ==========
     //
@@ -355,11 +363,17 @@ pub(super) struct RepoCache {
     // result. The data is filesystem-keyed and process-invariant, so per-Repo
     // scoping never bought anything.
     //
-    /// Cached `git status --porcelain` output per worktree: worktree_path -> raw porcelain.
+    /// Cached `git status --porcelain` output per worktree and untracked-files
+    /// mode: (worktree_path, untracked_files_all) -> raw porcelain.
     /// Populated by `WorkingTree::status_porcelain_cached()` so parallel tasks
     /// (working-tree diff + conflict detection) share one subprocess per worktree
-    /// instead of spawning `git status` twice.
-    pub(super) status_porcelain: DashMap<PathBuf, String>,
+    /// instead of spawning `git status` twice. The mode is part of the key:
+    /// the JSON list path asks for `--untracked-files=all` (individual
+    /// untracked files, for mtime collection) while every other caller uses
+    /// `normal` (one record per untracked directory); the two byte streams
+    /// are not interchangeable, so a `normal` entry must never be served to
+    /// a caller that needs `all` (and vice versa).
+    pub(super) status_porcelain: DashMap<(PathBuf, bool), Vec<u8>>,
     /// Process-scoped object databases created by observational repository
     /// clones. Original clones consult this shared set so Worktrunk's own
     /// temporary directories never appear as untracked worktree content.
@@ -1551,6 +1565,13 @@ impl Repository {
         self.wt_dir().join("trash")
     }
 
+    /// The file recording the worktree `wt switch` last left, for `wt switch -`.
+    ///
+    /// Returns `<git-common-dir>/wt/switch-history.json`.
+    pub fn switch_history_path(&self) -> PathBuf {
+        self.wt_dir().join("switch-history.json")
+    }
+
     /// The repository root path (the main worktree directory).
     ///
     /// - Normal repositories: the main worktree directory (parent of .git)
@@ -1838,21 +1859,24 @@ impl Repository {
         let context = path_to_logging_context(path);
         let cmd_str = "git fsmonitor--daemon start";
         tracing::debug!(cmd = cmd_str, context = %context, "$ {cmd_str} [{context}]");
-        let mut cmd = std::process::Command::new("git");
-        cmd.args(["fsmonitor--daemon", "start"])
-            .current_dir(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // The one production git spawn that bypasses `Cmd` (see the daemon
-        // rationale above), so it re-applies the test floor by hand.
-        crate::shell_exec::apply_hermetic_test_env(&mut cmd);
-        crate::shell_exec::scrub_directive_env_vars(&mut cmd);
         // Trace the daemon launch so it's attributed in the timeline rather than
         // appearing as a gap on the switch hot path. Wait without captured
         // pipes (unlike `Cmd::run`) — see the daemon rationale above.
         let mut trace = crate::trace::CommandTrace::new(Some(&context), cmd_str);
-        let result = crate::shell_exec::spawn(&mut cmd).and_then(|mut child| child.wait());
+        // `path` is a `wt`-chosen worktree: an inherited `GIT_DIR` would make
+        // its daemon bind the invoking worktree's socket.
+        let result = Cmd::new("git")
+            .args(["fsmonitor--daemon", "start"])
+            .current_dir(path)
+            .scrub_git_discovery_env()
+            .into_command()
+            .and_then(|mut cmd| {
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                crate::shell_exec::spawn(&mut cmd)
+            })
+            .and_then(|mut child| child.wait());
         match result {
             Ok(status) => {
                 trace.complete(status.success());
@@ -2049,8 +2073,8 @@ impl Repository {
     /// so a list has no batched form, and looping it is a fork per SHA — the
     /// trade this exists to avoid. `%h` folded into an existing `git log` is
     /// better still where it fits ([`commit_details_many`](Self::commit_details_many)),
-    /// but it needs the objects present and refuses the whole batch on one bad
-    /// ref, so it can't serve a list of forge-named commits or a cache of
+    /// but it needs the objects present and returns nothing for an absent one,
+    /// so it can't serve a list of forge-named commits or a cache of
     /// historical heads.
     ///
     /// What that costs against `short_sha` is disambiguation: git extends a
@@ -2073,7 +2097,7 @@ impl Repository {
     }
 
     /// Delay before showing progress output for slow operations.
-    /// See .claude/rules/cli-output-formatting.md: "Progress messages apply only to slow operations (>400ms)"
+    /// See `.claude/skills/writing-user-outputs/SKILL.md`: "Progress messages apply only to slow operations (>400ms)"
     pub const SLOW_OPERATION_DELAY_MS: i64 = 400;
 
     /// Run a git command with delayed output streaming.

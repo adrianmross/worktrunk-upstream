@@ -17,7 +17,7 @@
 //! ## Execution model
 //!
 //! Each command — whether serial or concurrent — gets its own shell process
-//! via [`ShellConfig`] (`sh` on Unix, Git Bash on Windows). Shell state
+//! via [`Cmd::shell`] (`sh` on Unix, Git Bash on Windows). Shell state
 //! (`cd`, `export`, environment) does not carry across steps.
 //!
 //! **Serial steps** run one at a time. If a step exits non-zero, the
@@ -69,13 +69,13 @@ use serde::{Deserialize, Serialize};
 
 use worktrunk::HookType;
 use worktrunk::git::{Repository, WorktrunkError};
-use worktrunk::shell_exec::{ShellConfig, scrub_git_discovery_env_vars};
+use worktrunk::shell_exec::Cmd;
 use worktrunk::trace::CommandTrace;
 
 use super::command_executor::{
     PreparedCommand, PreparedStep, expand_shell_template, hook_error_wrapper, wait_first_error,
 };
-use super::process::HookLog;
+use super::process::{HookLog, LogTarget};
 use worktrunk::config::HookSource;
 
 /// Serialized specification for a background hook pipeline.
@@ -124,7 +124,8 @@ pub fn run_pipeline() -> anyhow::Result<()> {
         match step {
             PreparedStep::Single(cmd) => {
                 let log_name = command_log_name(cmd.name.as_deref(), cmd_index);
-                let log_file = create_command_log(&spec, &log_dir, &log_name)?;
+                let log_file =
+                    create_command_log(&spec, &log_dir, &log_name, cmd.hook_head.as_deref())?;
                 let expanded =
                     expand_shell_template(&cmd.template, &cmd.context, &repo, &cmd.template_name)?;
                 let (mut child, mut trace) =
@@ -150,10 +151,9 @@ pub fn run_pipeline() -> anyhow::Result<()> {
 
 /// Spawn a shell command with its output redirected to a log file.
 ///
-/// Uses `ShellConfig` for portable shell detection (Git Bash on Windows,
-/// `sh` on Unix). stdout/stderr are redirected to `log_file` so each
-/// command gets its own log. Returns the `Child` so the caller controls
-/// when to wait.
+/// Runs through [`Cmd::shell`] (Git Bash on Windows, `sh` on Unix).
+/// stdout/stderr are redirected to `log_file` so each command gets its own
+/// log. Returns the `Child` so the caller controls when to wait.
 ///
 /// Stdin is closed: a detached step has no terminal, so a read returns EOF
 /// rather than blocking on one that isn't there.
@@ -162,23 +162,23 @@ fn spawn_shell_command(
     worktree_path: &Path,
     log_file: fs::File,
 ) -> anyhow::Result<(Child, CommandTrace)> {
-    let shell = ShellConfig::get()?;
     let log_err = log_file
         .try_clone()
         .context("failed to clone log file handle")?;
-    // Start the trace just before spawning; the caller resolves it once the
-    // child is waited on (see `wait_resolving`).
-    let mut trace = CommandTrace::new(None, expanded);
-    let mut command = shell.command(expanded);
-    command
-        .current_dir(worktree_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
     // Background hooks, like foreground ones, discover their repo from the
     // worktree cwd, not an inherited GIT_DIR/GIT_WORK_TREE (issue #3373). This
     // runner only ever executes hook pipelines, so the scrub is unconditional.
-    scrub_git_discovery_env_vars(&mut command);
+    let mut command = Cmd::shell(expanded)
+        .current_dir(worktree_path)
+        .scrub_git_discovery_env()
+        .into_command()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    // Start the trace just before spawning; the caller resolves it once the
+    // child is waited on (see `wait_resolving`).
+    let mut trace = CommandTrace::new(None, expanded);
     let child = match worktrunk::shell_exec::spawn(&mut command) {
         Ok(child) => child,
         Err(e) => {
@@ -239,7 +239,7 @@ fn run_concurrent_group(
     let spawn_result = (|| -> anyhow::Result<()> {
         for cmd in commands {
             let log_name = command_log_name(cmd.name.as_deref(), *cmd_index);
-            let log_file = create_command_log(spec, log_dir, &log_name)?;
+            let log_file = create_command_log(spec, log_dir, &log_name, cmd.hook_head.as_deref())?;
             let expanded =
                 expand_shell_template(&cmd.template, &cmd.context, repo, &cmd.template_name)?;
             let spawned = spawn_shell_command(&expanded, &spec.worktree_path, log_file)
@@ -301,15 +301,21 @@ fn command_log_name(name: Option<&str>, index: usize) -> String {
 }
 
 /// Create a per-command log file in the repository's log directory.
-fn create_command_log(spec: &PipelineSpec, log_dir: &Path, name: &str) -> anyhow::Result<fs::File> {
+fn create_command_log(
+    spec: &PipelineSpec,
+    log_dir: &Path,
+    name: &str,
+    head: Option<&str>,
+) -> anyhow::Result<fs::File> {
     let hook_log = HookLog::hook(spec.source, spec.hook_type, name);
-    let relative_path = hook_log.path(Path::new(""), &spec.branch);
-    worktrunk::utils::open_log_file(log_dir, &relative_path, false).with_context(|| {
-        format!(
-            "failed to create log file: {}",
-            log_dir.join(relative_path).display()
-        )
-    })
+    let log = LogTarget {
+        kind: &hook_log,
+        branch: &spec.branch,
+        head,
+    };
+    log.open(log_dir)
+        .map(|(_, file)| file)
+        .with_context(|| format!("failed to create log file: {}", log.path(log_dir).display()))
 }
 
 #[cfg(all(test, unix))]
@@ -327,6 +333,7 @@ mod tests {
             name: name.map(str::to_owned),
             template: "exit 7".into(),
             context: Default::default(),
+            hook_head: None,
             template_name: "user hook".into(),
             label: name.map_or_else(|| "user".into(), |name| format!("user:{name}")),
         };

@@ -9,11 +9,19 @@ use dashmap::mapref::entry::Entry;
 use crate::git::{CommandError, PlumbingDiff};
 use crate::shell_exec::Cmd;
 
+use super::integration::MergeTreeOutcome;
 use super::working_tree::{TempIndex, WorkingTree, path_to_logging_context};
 use super::{DiffStats, LineDiff, Repository};
 
 enum DiffSource<'a> {
-    Repository { repo: &'a Repository, path: PathBuf },
+    /// Git runs at `path`. A `worktree_local` diff reads a worktree `wt`
+    /// resolved, so it scrubs inherited Git discovery variables the way
+    /// [`WorkingTree::run_command`] does; a repo-level diff keeps them.
+    Repository {
+        repo: &'a Repository,
+        path: PathBuf,
+        worktree_local: bool,
+    },
     TempIndex(&'a TempIndex),
 }
 
@@ -47,21 +55,35 @@ pub struct PreparedDiff<'a> {
 }
 
 impl<'a> PreparedDiff<'a> {
-    fn new(repo: &'a Repository, path: PathBuf, sides: DiffSides) -> Self {
+    fn new(repo: &'a Repository, path: PathBuf, worktree_local: bool, sides: DiffSides) -> Self {
         Self {
-            source: DiffSource::Repository { repo, path },
+            source: DiffSource::Repository {
+                repo,
+                path,
+                worktree_local,
+            },
             sides,
         }
     }
 
     fn command(&self, args: &[String]) -> Cmd {
         match &self.source {
-            DiffSource::Repository { repo, path } => repo.with_object_store_env(
-                Cmd::new("git")
+            DiffSource::Repository {
+                repo,
+                path,
+                worktree_local,
+            } => {
+                let cmd = Cmd::new("git")
                     .args(args.iter().cloned())
                     .current_dir(path)
-                    .context(path_to_logging_context(path)),
-            ),
+                    .context(path_to_logging_context(path));
+                let cmd = if *worktree_local {
+                    cmd.scrub_git_discovery_env()
+                } else {
+                    cmd
+                };
+                repo.with_object_store_env(cmd)
+            }
             DiffSource::TempIndex(index) => index.command(args.iter().cloned()),
         }
     }
@@ -149,6 +171,7 @@ impl Repository {
         PreparedDiff::new(
             self,
             self.discovery_path().to_path_buf(),
+            false,
             DiffSides::Commits(from.into(), to.into()),
         )
     }
@@ -160,6 +183,7 @@ impl<'repo> WorkingTree<'repo> {
         PreparedDiff::new(
             self.repo,
             self.path.clone(),
+            true,
             DiffSides::WorkingTree(base.into()),
         )
     }
@@ -183,6 +207,7 @@ impl<'repo> WorkingTree<'repo> {
         PreparedDiff::new(
             self.repo,
             self.path.clone(),
+            true,
             DiffSides::Commits(from.into(), to.into()),
         )
     }
@@ -191,7 +216,12 @@ impl<'repo> WorkingTree<'repo> {
     ///
     /// For the changes a commit would record, `base` is [`Self::index_base`].
     pub fn prepare_staged_diff(&self, base: impl Into<String>) -> PreparedDiff<'repo> {
-        PreparedDiff::new(self.repo, self.path.clone(), DiffSides::Staged(base.into()))
+        PreparedDiff::new(
+            self.repo,
+            self.path.clone(),
+            true,
+            DiffSides::Staged(base.into()),
+        )
     }
 }
 
@@ -358,11 +388,12 @@ impl Repository {
     /// memory hits. The mapping is content-addressed (a commit's tree is
     /// immutable), so priming it from the authoritative batch is never stale.
     ///
-    /// Fails if any SHA is invalid — `git log --no-walk` refuses the whole
-    /// batch on a single bad ref. Callers should surface the error rather
-    /// than fall back to per-SHA fetches: the batch is the only commit-detail
-    /// fetch path left, and quietly swallowing the failure produces empty
-    /// cells without telling the user why.
+    /// **Missing objects are omitted, not fatal.** `--ignore-missing` keeps
+    /// one unreadable SHA (a worktree whose HEAD names an absent object, or
+    /// the null OID of an unborn branch) from failing the whole batch, so the
+    /// readable commits still get their details. A requested SHA absent from
+    /// the returned map is one git couldn't read; callers that show details
+    /// should say so rather than leave its cells empty without explanation.
     pub fn commit_details_many(
         &self,
         commits: &[&str],
@@ -372,6 +403,8 @@ impl Repository {
         }
 
         // --no-walk shows exactly the named commits without DAG walking.
+        // --ignore-missing drops SHAs naming absent objects instead of
+        // refusing the batch.
         // --no-show-signature suppresses GPG verification output that otherwise
         // contaminates stdout when log.showSignature is set.
         // %T (tree SHA) rides along to prime the commit→tree cache; it's placed
@@ -380,6 +413,7 @@ impl Repository {
             "log",
             "--no-walk",
             "--no-show-signature",
+            "--ignore-missing",
             "--format=%H%x00%h%x00%ct%x00%T%x00%s",
         ];
         args.extend(commits);
@@ -653,28 +687,111 @@ impl Repository {
             return Ok(LineDiff::default());
         };
 
+        let result = self.tree_shortstat(&merge_base, head_sha, sparse_paths)?;
+        if use_cache {
+            super::sha_cache::put_diff_stats(self, base_sha, head_sha, result);
+        }
+        Ok(result)
+    }
+
+    /// Line diff statistics for what merging `branch_sha` into `target_sha`
+    /// would add: `target`'s tree against the tree
+    /// `git merge-tree --write-tree <target> <branch>` produces.
+    ///
+    /// This is the quantity the integration probe reduces to a boolean
+    /// (`would_merge_add`): a branch whose changes already reached the target
+    /// by squash merge, and still merge cleanly, reports nothing, where the
+    /// three-dot diff from the merge-base reports everything the branch wrote.
+    /// `wt list`'s `^…±` column and `⊂` symbol agree only on that clean-merge
+    /// case against the primary target: `⊂` can also come from a patch-id
+    /// match or the secondary target, and a conflicting merge falls back to the
+    /// three-dot diff below. The merge resolves the
+    /// branch against the target's current content, so counts can also differ
+    /// from the three-dot diff on a branch the target has since overlapped.
+    ///
+    /// Shares the merge-tree subprocess with the integration and conflict
+    /// probes through the in-memory merge-tree map, so the cold cost over the
+    /// three-dot diff is one tree-to-tree diff in its place. Falls back to the
+    /// three-dot [`Self::branch_diff_stats_by_sha`] when there is no merged
+    /// tree to measure — a conflicting merge, or an orphan branch.
+    ///
+    /// Caches the stats, never the merged tree: nothing references the tree
+    /// `merge-tree --write-tree` writes, so `git gc` can prune it.
+    pub fn merge_add_diff_stats_by_sha(
+        &self,
+        target_sha: &str,
+        branch_sha: &str,
+    ) -> anyhow::Result<LineDiff> {
+        // Same sparse-checkout rule as the three-dot diff: the pathspec makes
+        // the result depend on the checkout, not only the two SHAs.
+        let sparse_paths = self.sparse_checkout_paths();
+        if !sparse_paths.is_empty() {
+            return self.compute_merge_add_diff_stats(target_sha, branch_sha, sparse_paths);
+        }
+
+        match self
+            .cache
+            .merge_add_stats
+            .entry((target_sha.to_string(), branch_sha.to_string()))
+        {
+            Entry::Occupied(e) => Ok(*e.get()),
+            Entry::Vacant(e) => {
+                if let Some(cached) =
+                    super::sha_cache::merge_add_stats(self, target_sha, branch_sha)
+                {
+                    return Ok(*e.insert(cached));
+                }
+                let result =
+                    self.compute_merge_add_diff_stats(target_sha, branch_sha, sparse_paths)?;
+                super::sha_cache::put_merge_add_stats(self, target_sha, branch_sha, result);
+                Ok(*e.insert(result))
+            }
+        }
+    }
+
+    fn compute_merge_add_diff_stats(
+        &self,
+        target_sha: &str,
+        branch_sha: &str,
+        sparse_paths: &[String],
+    ) -> anyhow::Result<LineDiff> {
+        // Unrelated histories can't be merge-tree simulated (git refuses with
+        // exit 128); the three-dot path reports them as empty.
+        if self.merge_base_by_sha(target_sha, branch_sha)?.is_none() {
+            return self.branch_diff_stats_by_sha(target_sha, branch_sha);
+        }
+        let merged_tree = match self.merge_tree_outcome(target_sha, branch_sha)? {
+            MergeTreeOutcome::Clean { tree } => tree,
+            MergeTreeOutcome::Conflict => {
+                return self.branch_diff_stats_by_sha(target_sha, branch_sha);
+            }
+        };
+
+        let _guard = super::super::HEAVY_OPS_SEMAPHORE.acquire();
+        self.tree_shortstat(target_sha, &merged_tree, sparse_paths)
+    }
+
+    /// `git diff-tree --shortstat` line counts from tree-ish `from` to `to`,
+    /// limited to `sparse_paths` when a sparse checkout is active. Shared by
+    /// both `^…±` measures so they count lines the same way.
+    fn tree_shortstat(
+        &self,
+        from: &str,
+        to: &str,
+        sparse_paths: &[String],
+    ) -> anyhow::Result<LineDiff> {
         // Sparse paths are root-relative, but git resolves pathspecs against
         // the cwd, which is the user's subdirectory when run from one.
         let sparse_pathspecs: Vec<String> = sparse_paths
             .iter()
             .map(|path| format!(":(top){path}"))
             .collect();
-        let mut args = PlumbingDiff::Tree.args(&[
-            "-r",
-            "--shortstat",
-            "--find-renames",
-            &merge_base,
-            head_sha,
-            "--",
-        ]);
+        let mut args =
+            PlumbingDiff::Tree.args(&["-r", "--shortstat", "--find-renames", from, to, "--"]);
         args.extend(sparse_pathspecs.iter().map(String::as_str));
 
         let stdout = self.run_command(&args)?;
-        let result = LineDiff::from_shortstat(&stdout);
-        if use_cache {
-            super::sha_cache::put_diff_stats(self, base_sha, head_sha, result);
-        }
-        Ok(result)
+        Ok(LineDiff::from_shortstat(&stdout))
     }
 }
 
