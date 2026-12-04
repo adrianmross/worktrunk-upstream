@@ -1506,6 +1506,7 @@ fn execute_switch(
                         vars = vars
                             .with_base_strs(base_branch.as_deref(), base_worktree_path.as_deref());
                     }
+<<<<<<< HEAD
                     let extra_vars = vars.as_extra_vars();
                     // The worktree stays behind when setup fails, and switching
                     // to it again doesn't re-run pre-start, so name the command
@@ -1519,6 +1520,22 @@ fn execute_switch(
                                 pre_start_retry_command(&worktree_path, &referenced, &extra_vars),
                             )
                         })?;
+=======
+                    // The worktree stays behind when setup fails, and switching
+                    // to it again doesn't re-run pre-start, so name the command
+                    // that does.
+                    ctx.execute_pre_create_commands(
+                        &vars.as_extra_vars(),
+                        hook_plan,
+                        &worktree_path,
+                    )
+                    .map_err(|err| {
+                        add_hook_retry_hint(
+                            err,
+                            suggest_command_in_dir(&worktree_path, "hook", &["pre-start"], &[]),
+                        )
+                    })?;
+>>>>>>> origin/fix/pre-start-retry-hint
                 }
 
                 // Record successful switch in history
