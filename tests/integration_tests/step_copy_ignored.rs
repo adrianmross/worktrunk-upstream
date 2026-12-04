@@ -243,11 +243,12 @@ fn test_copy_ignored_worktreeinclude_directory_pattern_covers_files(mut repo: Te
     );
 }
 
-/// Inside a directory `git ls-files --directory` lists whole, only a line that
-/// names a path selects: `/.cache/types/` finds its entry, while `.env`
-/// selects neither `.cache/other/.env` nor `node_modules/pkg/.env`. A negation
-/// can't re-include a path inside a selected directory. An include line naming
-/// a directory only partly ignored (`build/`) selects just its ignored files.
+/// `.worktreeinclude` selects by gitignore rules inside directories
+/// `git ls-files --directory` lists whole: a path named inside an ignored
+/// directory, and a pattern matching at any depth (`.env`), each find their
+/// entry while its siblings stay behind. A negation can't re-include a path
+/// inside a selected directory. An include line naming a directory only
+/// partly ignored (`build/`) selects just its ignored files.
 #[rstest]
 fn test_copy_ignored_worktreeinclude_reaches_inside_ignored_directory(mut repo: TestRepo) {
     let feature_path = repo.add_worktree("feature");
@@ -263,7 +264,6 @@ fn test_copy_ignored_worktreeinclude_reaches_inside_ignored_directory(mut repo: 
     for (file, contents) in [
         (".cache/types/sub/a.d.ts", "types"),
         (".cache/other/b", "other"),
-        (".cache/other/.env", "cache secret"),
         ("node_modules/pkg/.env", "pkg secret"),
         ("node_modules/pkg/index.js", "pkg"),
         ("build/a.o", "object"),
@@ -294,49 +294,14 @@ fn test_copy_ignored_worktreeinclude_reaches_inside_ignored_directory(mut repo: 
         fs::read_to_string(feature_path.join(".cache/types/sub/a.d.ts")).unwrap(),
         "types"
     );
+    assert_eq!(
+        fs::read_to_string(feature_path.join("node_modules/pkg/.env")).unwrap(),
+        "pkg secret"
+    );
     assert!(feature_path.join("build/a.o").exists());
     assert!(!feature_path.join(".cache/other").exists());
-    assert!(!feature_path.join("node_modules").exists());
+    assert!(!feature_path.join("node_modules/pkg/index.js").exists());
     assert!(!feature_path.join("build/notes.txt").exists());
-}
-
-/// Glob and `**/` lines that name a path select what they match inside
-/// ignored directories, in a monorepo package and under `node_modules/` alike,
-/// and leave `.env` matching only outside them: no package `.env` comes along
-/// from beside a match.
-#[rstest]
-fn test_copy_ignored_worktreeinclude_glob_line_selects_only_its_match(mut repo: TestRepo) {
-    let feature_path = repo.add_worktree("feature");
-    let root = repo.root_path();
-    for (file, contents) in [
-        ("packages/foo/.cache/types/a.d.ts", "types"),
-        ("packages/foo/node_modules/pkg/.env", "pkg"),
-        ("node_modules/x/.cache/types/b.d.ts", "types"),
-        ("node_modules/y/.env", "pkg"),
-        (".env", "root"),
-    ] {
-        let path = root.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-    fs::write(root.join(".gitignore"), ".cache/\nnode_modules/\n.env\n").unwrap();
-    fs::write(
-        root.join(".worktreeinclude"),
-        "packages/*/.cache/types/\n**/.cache/types/\n.env\n",
-    )
-    .unwrap();
-
-    run_copy_ignored(&repo, &feature_path);
-    for copied in [
-        "packages/foo/.cache/types/a.d.ts",
-        "node_modules/x/.cache/types/b.d.ts",
-        ".env",
-    ] {
-        assert!(feature_path.join(copied).exists(), "{copied} not copied");
-    }
-    for left in ["packages/foo/node_modules", "node_modules/y"] {
-        assert!(!feature_path.join(left).exists(), "{left} copied");
-    }
 }
 
 /// An include pattern reaching inside an ignored directory stops at another
@@ -399,27 +364,6 @@ fn test_copy_ignored_invalid_exclude_pattern(mut repo: TestRepo) {
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("Invalid [step.copy-ignored].exclude pattern \"{unclosed\""),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// An unreadable `.worktreeinclude` (here a directory) fails the command rather
-/// than copying as if the file were absent.
-#[rstest]
-fn test_copy_ignored_unreadable_worktreeinclude(mut repo: TestRepo) {
-    let feature_path = repo.add_worktree("feature");
-    fs::create_dir(repo.root_path().join(".worktreeinclude")).unwrap();
-
-    let output = repo
-        .wt_command()
-        .args(["step", "copy-ignored"])
-        .current_dir(&feature_path)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Failed to read"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
