@@ -331,6 +331,12 @@ pub struct ListItem {
     /// columns are configured.
     pub custom_values: Vec<String>,
 
+    /// This row's `[list] short-codes` code, padded to the widest code so
+    /// branch names stay aligned, plus a separating space. Rendered before
+    /// the name in the Branch cell; empty when short codes are off, and blank
+    /// padding for a row without a worktree.
+    pub short_code: String,
+
     /// Which fact families hold *seeded* conservative defaults rather than
     /// computed results (see `seed_skipped_task_defaults`). The table wants
     /// the conservative values; schema-2 JSON reports the seeded families as
@@ -433,6 +439,7 @@ impl ListItem {
             status_symbols: StatusSymbols::default(),
             statusline: None,
             custom_values: Vec::new(),
+            short_code: String::new(),
             seeded: SeededFacts::default(),
             kind,
         }
@@ -584,6 +591,11 @@ impl ListItem {
     /// and the alternative rendering `wt list` uses when links are unavailable
     /// (the URL in full) would outgrow this line's budget. See
     /// [`format_url_cell`].
+    /// The bare short code (no padding), when this row has one.
+    pub fn code(&self) -> Option<&str> {
+        Some(self.short_code.trim_end()).filter(|code| !code.is_empty())
+    }
+
     pub fn format_statusline_segments(&self) -> Vec<super::statusline_segment::StatuslineSegment> {
         use super::statusline_segment::StatuslineSegment;
 
