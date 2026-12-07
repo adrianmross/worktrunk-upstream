@@ -12,23 +12,27 @@
 //! - agent worktrees: registrations under `.claude/worktrees/` or `.codex/`, and
 //!   unregistered directories left in a worktree's `.claude/worktrees/`
 //! - wt binaries: the `wt` / `git-wt` executables on PATH and `WORKTRUNK_BIN`
-//!   report different `--version`s
+//!   report different `--version`s; with `wt-bin` set, the first on PATH or
+//!   `WORKTRUNK_BIN` is not that binary
 //! - agent branches: `agent-<hex id>` branches, from Claude Code's `Agent`
 //!   isolation, that no worktree has checked out, merged or not
 //!
 //! `--fix` runs only `git worktree prune`, which clears the stale entries and
 //! touches no directory or branch.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use color_print::cformat;
-use worktrunk::git::Repository;
-use worktrunk::path::{canonicalize_with_parents, format_path_for_display, paths_match};
+use worktrunk::git::{ErrorExt, Repository, WorktrunkError, resolve_input_path};
+use worktrunk::path::{
+    canonicalize_with_parents, expand_tilde, format_path_for_display, paths_match,
+};
 use worktrunk::shell_exec::Cmd;
 use worktrunk::styling::{
-    eprintln, format_with_gutter, hint_message, info_message, println, success_message,
-    warning_message,
+    eprintln, error_message, format_with_gutter, hint_message, info_message, println,
+    progress_message, success_message, warning_message,
 };
 
 use super::super::worktree::compute_worktree_path;
@@ -68,6 +72,7 @@ pub(crate) enum FindingKind {
     AgentWorktree,
     AgentDirectory,
     WtBinaries,
+    WtBin,
     MergedAgentBranch,
     UnmergedAgentBranch,
 }
@@ -112,6 +117,9 @@ impl Finding {
             FindingKind::WtBinaries => cformat!(
                 "wt binaries report different versions; agents and hooks without <bold>WORKTRUNK_BIN</> run the first on PATH, <bold>{path}</>"
             ),
+            FindingKind::WtBin => cformat!(
+                "wt binaries agents and hooks run are not the configured <bold>wt-bin</>, <bold>{path}</>"
+            ),
             FindingKind::MergedAgentBranch => {
                 cformat!("Agent branch <bold>{branch}</> has no worktree; merged ({detail})")
             }
@@ -133,7 +141,10 @@ impl Finding {
     fn render(&self) -> String {
         let warning = warning_message(self.line());
         match (self.kind, &self.detail) {
-            (FindingKind::BrokenWorktree | FindingKind::WtBinaries, Some(error)) => {
+            (
+                FindingKind::BrokenWorktree | FindingKind::WtBinaries | FindingKind::WtBin,
+                Some(error),
+            ) => {
                 format!("{warning}\n{}", format_with_gutter(error, None))
             }
             (FindingKind::RootBranch, _) => format!(
@@ -168,51 +179,139 @@ impl Finding {
     }
 }
 
-pub fn step_doctor(fix: bool, format: crate::cli::SwitchFormat) -> anyhow::Result<()> {
-    let repo = Repository::current()?;
-    let findings = diagnose(&repo)?;
+/// A finding tagged with its repository, for `--repo` with `--format=json`.
+#[derive(serde::Serialize)]
+struct RepoFinding {
+    repo: PathBuf,
+    #[serde(flatten)]
+    finding: Finding,
+}
+
+pub fn step_doctor(
+    repos: Vec<PathBuf>,
+    fix: bool,
+    format: crate::cli::SwitchFormat,
+) -> anyhow::Result<()> {
+    let json = format == crate::cli::SwitchFormat::Json;
+    if repos.is_empty() {
+        let repo = Repository::current()?;
+        let findings = diagnose(&repo)?;
+        if json {
+            print_json(&findings)?;
+        } else {
+            print_report(&findings, fix);
+        }
+        return prune_stale(&repo, &findings, fix);
+    }
+
+    let mut seen = HashSet::new();
+    let mut tagged = Vec::new();
+    let mut failed = false;
+    for path in repos.iter().map(resolve_input_path) {
+        // A shell glob like `~/code/org/*` also matches plain files.
+        if !path.is_dir() {
+            continue;
+        }
+        let display = format_path_for_display(&path);
+        let repo = match Repository::at(path.clone()) {
+            Ok(repo) if repo.repo_path().is_ok_and(|root| paths_match(root, &path)) => repo,
+            _ => {
+                eprintln!(
+                    "{}",
+                    info_message(cformat!(
+                        "Skipping <bold>{display}</> (not a repository's primary checkout)"
+                    ))
+                );
+                continue;
+            }
+        };
+        if !seen.insert(repo.git_common_dir().to_path_buf()) {
+            continue;
+        }
+        if !json {
+            eprintln!(
+                "{}",
+                progress_message(cformat!("Checking <bold>{display}</>..."))
+            );
+        }
+        let result = diagnose(&repo).and_then(|findings| {
+            if !json {
+                print_report(&findings, fix);
+            }
+            prune_stale(&repo, &findings, fix)?;
+            Ok(findings)
+        });
+        match result {
+            Ok(findings) => tagged.extend(findings.into_iter().map(|finding| RepoFinding {
+                repo: path.clone(),
+                finding,
+            })),
+            Err(err) => {
+                if err.interrupt_signal().is_some() {
+                    return Err(err);
+                }
+                let detail = err
+                    .render_diagnostic()
+                    .unwrap_or_else(|| err.display_message());
+                eprintln!("{}", error_message(format!("Failed in {display}")));
+                eprintln!("{}", format_with_gutter(&detail, None));
+                failed = true;
+            }
+        }
+    }
+    if json {
+        print_json(&tagged)?;
+    }
+    if failed {
+        return Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into());
+    }
+    Ok(())
+}
+
+/// Print `findings` as text, with the hints that apply to them.
+fn print_report(findings: &[Finding], fix: bool) {
+    if findings.is_empty() {
+        eprintln!("{}", info_message("No worktree problems found"));
+        return;
+    }
+    for finding in findings {
+        println!("{}", finding.render());
+    }
+    if !fix && findings.iter().any(|f| f.kind == FindingKind::StaleEntry) {
+        println!(
+            "{}",
+            hint_message(cformat!(
+                "To clear stale entries, run <underline>wt step doctor --fix</>"
+            ))
+        );
+    }
+    if findings.iter().any(|f| {
+        matches!(
+            f.kind,
+            FindingKind::AgentWorktree | FindingKind::AgentDirectory
+        )
+    }) {
+        println!(
+            "{}",
+            hint_message(cformat!(
+                "To move registered agent worktrees to their <bold>worktree-path</> location, run <underline>wt step relocate</>"
+            ))
+        );
+        println!(
+            "{}",
+            hint_message(cformat!(
+                "To have Claude Code create worktrees in this layout, run <underline>wt config plugins claude install</>"
+            ))
+        );
+    }
+}
+
+/// With `--fix`, clear `repo`'s stale entries with `git worktree prune`.
+fn prune_stale(repo: &Repository, findings: &[Finding], fix: bool) -> anyhow::Result<()> {
     let stale = findings
         .iter()
         .filter(|f| f.kind == FindingKind::StaleEntry)
         .count();
-
-    if format == crate::cli::SwitchFormat::Json {
-        print_json(&findings)?;
-    } else if findings.is_empty() {
-        eprintln!("{}", info_message("No worktree problems found"));
-    } else {
-        for finding in &findings {
-            println!("{}", finding.render());
-        }
-        if stale > 0 && !fix {
-            println!(
-                "{}",
-                hint_message(cformat!(
-                    "To clear stale entries, run <underline>wt step doctor --fix</>"
-                ))
-            );
-        }
-        if findings.iter().any(|f| {
-            matches!(
-                f.kind,
-                FindingKind::AgentWorktree | FindingKind::AgentDirectory
-            )
-        }) {
-            println!(
-                "{}",
-                hint_message(cformat!(
-                    "To move registered agent worktrees to their <bold>worktree-path</> location, run <underline>wt step relocate</>"
-                ))
-            );
-            println!(
-                "{}",
-                hint_message(cformat!(
-                    "To have Claude Code create worktrees in this layout, run <underline>wt config plugins claude install</>"
-                ))
-            );
-        }
-    }
-
     if fix && stale > 0 {
         repo.run_command(&["worktree", "prune"])?;
         eprintln!(
@@ -410,7 +509,10 @@ pub(crate) fn diagnose(repo: &Repository) -> anyhow::Result<Vec<Finding>> {
         }
     }
 
-    findings.extend(wt_binaries_finding());
+    findings.extend(match &config.wt_bin {
+        Some(bin) => wt_bin_finding(Path::new(bin)),
+        None => wt_binaries_finding(),
+    });
     Ok(findings)
 }
 
@@ -463,6 +565,33 @@ fn wt_binaries_finding() -> Option<Finding> {
         path: Some(versions[0].0.clone()),
         branch: None,
         detail: Some(detail),
+        fix: None,
+    })
+}
+
+/// With `wt-bin` set, the binaries agents and hooks would run instead: the
+/// first `wt` on PATH, and `WORKTRUNK_BIN` when set.
+fn wt_bin_finding(expected: &Path) -> Option<Finding> {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let expected = canonical(&expand_tilde(expected));
+    let name = if cfg!(windows) { "git-wt" } else { "wt" };
+    let mut mismatches = Vec::new();
+    match which::which(name) {
+        Ok(path) if canonical(&path) == expected => {}
+        Ok(path) => mismatches.push(format!("PATH → {}", format_path_for_display(&path))),
+        Err(_) => mismatches.push(format!("PATH → no {name} found")),
+    }
+    if let Some(bin) = std::env::var_os("WORKTRUNK_BIN").map(PathBuf::from)
+        && canonical(&bin) != expected
+    {
+        mismatches.push(format!("WORKTRUNK_BIN → {}", format_path_for_display(&bin)));
+    }
+    (!mismatches.is_empty()).then(|| Finding {
+        kind: FindingKind::WtBin,
+        path: Some(expected),
+        branch: None,
+        detail: Some(mismatches.join("\n")),
         fix: None,
     })
 }
