@@ -46,17 +46,17 @@ use commands::{
     clear_approvals, flag_pair, handle_alias_dry_run, handle_alias_show, handle_antigravity_hook,
     handle_antigravity_install, handle_antigravity_uninstall, handle_cache_clear, handle_cache_get,
     handle_claude_approve_enter_worktree, handle_claude_hook, handle_claude_install,
-    handle_claude_install_statusline, handle_claude_uninstall, handle_codex_install,
-    handle_codex_uninstall, handle_completions, handle_config_create, handle_config_show,
-    handle_config_update, handle_configure_shell, handle_custom_command, handle_hints_clear,
-    handle_hints_get, handle_hook_show, handle_init, handle_list, handle_logs_list,
-    handle_logs_profile, handle_merge, handle_omp_install, handle_omp_uninstall,
+    handle_claude_install_statusline, handle_claude_uninstall, handle_codex_hook,
+    handle_codex_install, handle_codex_uninstall, handle_completions, handle_config_create,
+    handle_config_show, handle_config_update, handle_configure_shell, handle_custom_command,
+    handle_hints_clear, handle_hints_get, handle_hook_show, handle_init, handle_list,
+    handle_logs_list, handle_logs_profile, handle_merge, handle_omp_install, handle_omp_uninstall,
     handle_opencode_install, handle_opencode_uninstall, handle_pi_install, handle_pi_uninstall,
     handle_promote, handle_rebase, handle_remove_command, handle_show_theme, handle_squash,
     handle_state_clear, handle_state_clear_all, handle_state_get, handle_state_set,
     handle_state_show, handle_switch_command, handle_unconfigure_shell, handle_vars_clear,
     handle_vars_get, handle_vars_list, handle_vars_set, list_approvals, run_hook, step_commit,
-    step_copy_ignored, step_diff, step_eval, step_for_each, step_prune, step_relocate,
+    step_copy_ignored, step_diff, step_doctor, step_eval, step_for_each, step_prune, step_relocate,
     step_restore, step_tether,
 };
 
@@ -388,6 +388,7 @@ fn handle_step_command(
             format,
         } => step_relocate(branches, repos, dry_run, commit, clobber, format),
         StepCommand::Restore { branch, format } => step_restore(branch.as_deref(), yes, format),
+        StepCommand::Doctor { fix, format } => step_doctor(fix, format),
         StepCommand::Tether { command } => step_tether(&command, working_dir.as_deref()),
         StepCommand::External(args) => commands::step_alias(args, yes),
     }
@@ -641,6 +642,7 @@ fn handle_plugins_command(action: ConfigPluginsCommand, yes: bool) -> anyhow::Re
         ConfigPluginsCommand::Codex { action } => match action {
             ConfigPluginsCodexCommand::Install => handle_codex_install(yes),
             ConfigPluginsCodexCommand::Uninstall => handle_codex_uninstall(yes),
+            ConfigPluginsCodexCommand::Hook => handle_codex_hook(),
         },
         ConfigPluginsCommand::Omp { action } => match action {
             ConfigPluginsOmpCommand::Install => handle_omp_install(yes),

@@ -24,6 +24,10 @@ Repo-root skills/ is the authored set. plugins/worktrunk/skills/ is a generated,
 
 Claude hooks mark working on UserPromptSubmit, waiting on Notification, AskUserQuestion, PermissionRequest, Stop, and StopFailure (a turn ending on an API error, which skips Stop), and clear on SessionEnd. The marker-only events run as async hooks so Claude Code does not wait on the write; PermissionRequest stays synchronous because its output approves EnterWorktree, which Claude Code ignores from an async hook. Async writes are unordered, and a write that finds config.lock held retries for up to a second. A user interrupt has no hook, so the working marker can persist. Claude resolves markers from CLAUDE_PROJECT_DIR, which also leaves EnterWorktree sessions marked on their launch worktree.
 
+<<<<<<< HEAD
 Antigravity hooks mark working on PreInvocation, waiting on PreToolUse (`ask_question`) and Stop (including user cancellation). Antigravity has no SessionEnd event, so the marker rests at 💬 after a session closes until another session runs or `wt config state marker clear`. Antigravity resolves the worktree from the stdin payload's `cwd` (falling back through `workspacePaths` until one resolves to a Git repository), never the hook process working directory (which is the plugin root).
 
 Codex hooks mark working on UserPromptSubmit, waiting on PermissionRequest and Stop, and clear on SessionEnd. Codex currently resolves the worktree from the hook process directory. When a harness exposes a stable session project directory, pass it with Worktrunk's global -C.
+=======
+Codex hooks mark working on UserPromptSubmit, waiting on PermissionRequest and Stop, and clear on SessionEnd. Codex SessionStart runs `wt config plugins codex hook`, which reports `wt step doctor` findings for the payload cwd, as Claude SessionStart does. Codex and Gemini currently resolve the worktree from the hook process directory. When a harness exposes a stable session project directory, pass it with Worktrunk's global -C.
+>>>>>>> 74e440a79 (feat(plugins): report worktree problems at Codex session start)

@@ -22,7 +22,7 @@ pub use antigravity::{
     handle_antigravity_hook, handle_antigravity_install, handle_antigravity_uninstall,
 };
 pub use approvals::{add_approvals, clear_approvals, list_approvals};
-pub use codex::{handle_codex_install, handle_codex_uninstall};
+pub use codex::{handle_codex_hook, handle_codex_install, handle_codex_uninstall};
 pub use create::handle_config_create;
 pub use hints::{handle_hints_clear, handle_hints_get};
 pub use omp::{handle_omp_install, handle_omp_uninstall};

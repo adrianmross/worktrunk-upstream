@@ -5777,7 +5777,8 @@ fn test_codex_plugin_metadata_is_valid_json() {
     assert_eq!(markers["name"], "worktrunk-markers");
     // Exactly the Codex-native events — no Claude-only `Notification`,
     // `WorktreeCreate`, or `WorktreeRemove`. `Stop` returns 🤖 to 💬 at turn
-    // end, and `SessionEnd` clears the marker when the main thread ends.
+    // end, `SessionEnd` clears the marker when the main thread ends, and
+    // `SessionStart` hands the session `wt step doctor`'s findings.
     let codex_hooks = markers
         .get("hooks")
         .and_then(|h| h.get("hooks"))
@@ -5794,6 +5795,7 @@ fn test_codex_plugin_metadata_is_valid_json() {
         [
             "PermissionRequest",
             "SessionEnd",
+            "SessionStart",
             "Stop",
             "UserPromptSubmit"
         ]
@@ -6114,7 +6116,7 @@ fn test_plugin_layout_is_consolidated() {
     // that carries an inline program. The root stays unbraced: Claude hands
     // each command to the user's login shell before `bash` launches, and fish
     // rejects `${CLAUDE_PLUGIN_ROOT}` ("Variables cannot be bracketed"). The
-    // marker events end in `|| true`: a `wt` too old to have `hook` exits 2,
+    // marker events and SessionStart end in `|| true`: a `wt` too old to have `hook` exits 2,
     // which Claude Code reads as blocking the prompt, tool call, permission,
     // or stop. The worktree events must fail when `wt` does.
     //
@@ -6133,6 +6135,7 @@ fn test_plugin_layout_is_consolidated() {
             "PermissionRequest",
             "PreToolUse",
             "SessionEnd",
+            "SessionStart",
             "Stop",
             "StopFailure",
             "UserPromptSubmit",
@@ -6260,9 +6263,9 @@ fn test_codex_hooks_carry_windows_commands() {
         .collect();
     assert_eq!(
         hooks.len(),
-        4,
-        "expected all 4 Codex hooks (UserPromptSubmit, PermissionRequest, Stop, \
-         SessionEnd); a newly added one must be pinned too"
+        5,
+        "expected all 5 Codex hooks (SessionStart, UserPromptSubmit, \
+         PermissionRequest, Stop, SessionEnd); a newly added one must be pinned too"
     );
 
     for hook in hooks {

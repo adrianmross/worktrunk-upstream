@@ -846,6 +846,7 @@ fn test_complete_step_subcommands(repo: TestRepo) {
         "Missing copy-ignored"
     );
     assert!(subcommands.contains(&"diff"), "Missing diff");
+    assert!(subcommands.contains(&"doctor"), "Missing doctor");
     assert!(subcommands.contains(&"eval"), "Missing eval");
     assert!(subcommands.contains(&"for-each"), "Missing for-each");
     assert!(subcommands.contains(&"promote"), "Missing promote");
