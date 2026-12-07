@@ -8,10 +8,23 @@
 //!
 //! ## Policy
 //!
-//! - **macOS**: `taskpolicy -b` enters `PRIO_DARWIN_BG` — lowers CPU
-//!   scheduling *and* throttles disk + network I/O (see `setpriority(2)`).
-//!   `nice(1)`/`renice(8)` only touch CPU on Darwin, leaving the dominant
-//!   cost of a bulk `rm -rf` or reflink-fallback copy on APFS un-throttled.
+//! - **macOS**: `taskpolicy -c utility`, a utility QoS clamp that lowers
+//!   both CPU scheduling and I/O tier. Not `taskpolicy -b`
+//!   (`PRIO_DARWIN_BG`) or `-c background`: those put I/O in the
+//!   background throttle tier, which makes no progress while
+//!   normal-priority I/O keeps the device busy. Under sustained disk
+//!   activity (a test suite, Spotlight indexing) a 20k-file `rm -rf` under
+//!   `-b` or `-c background` hit a 120s timeout, and each stalled trash
+//!   drain held its `sh`, `wt`, and `git` processes open until a test suite
+//!   accumulated hundreds of them. The same `rm -rf` under `-c utility` ran
+//!   slower than at normal priority but always finished (3-10s under load).
+//!   Background work that finishes slowly is acceptable; background work
+//!   that never finishes is not.
+//!
+//!   [`lower_current_process`] still uses `renice -n 19` (CPU only):
+//!   `taskpolicy -p` documents only `-b`/`-B` and the tier flags, and
+//!   rejects `-d`, so there is no supported way to apply the utility clamp
+//!   to a running pid.
 //! - **Linux**: `nice -n 19` for CPU plus best-effort `ionice -c 3` (idle
 //!   class) for I/O. `ionice` is probed once via `which` — it ships in
 //!   `util-linux` on every mainstream distro and is enabled in Alpine's
@@ -21,9 +34,8 @@
 //!
 //! ## Why shell out?
 //!
-//! `setpriority(2)` (with `PRIO_DARWIN_BG` on Darwin) and `setiopolicy_np(3)`
-//! would be more direct, but both are unsafe FFI and the crate has
-//! `#![forbid(unsafe_code)]`.
+//! `setpriority(2)` and `ioprio_set(2)` would be more direct, but both are
+//! unsafe FFI and the crate has `#![forbid(unsafe_code)]`.
 //!
 //! ## Forms
 //!
@@ -31,11 +43,12 @@
 //!   worktrunk process (and any threads/children it later spawns) should run
 //!   at lower priority. The policy is inherited across `fork`/`exec`.
 //! - [`command`] — build a [`Cmd`] that starts its child under the
-//!   policy, by wrapping it in `taskpolicy -b <cmd>` or
-//!   `ionice … nice … <cmd>`. Used for detached background spawns where we
-//!   want the wrapper tool itself to apply the policy and then exec the real
-//!   work. The caller adds arguments and environment to the [`Cmd`] like any
-//!   other, so the wrapper and the work it execs get the same setup.
+//!   policy, by wrapping it in `taskpolicy -c utility <cmd>` (macOS),
+//!   `nice -n 19 -- <cmd>`, or `ionice … nice … <cmd>`. Used for detached
+//!   background spawns where we want the wrapper tool itself to apply the
+//!   policy and then exec the real work. The caller adds arguments and
+//!   environment to the [`Cmd`] like any other, so the wrapper and the
+//!   work it execs get the same setup.
 //!
 //! ## Background-hook context signalling
 //!
@@ -98,14 +111,10 @@ pub fn lower_current_process() {
             let _ = Cmd::new(program).args(args.iter().copied()).run();
         };
 
-        #[cfg(target_os = "macos")]
-        run("/usr/sbin/taskpolicy", &["-b", "-p", &pid]);
+        run("renice", &["-n", "19", "-p", &pid]);
         #[cfg(not(target_os = "macos"))]
-        {
-            run("renice", &["-n", "19", "-p", &pid]);
-            if *HAS_IONICE {
-                run("ionice", &["-c", "3", "-p", &pid]);
-            }
+        if *HAS_IONICE {
+            run("ionice", &["-c", "3", "-p", &pid]);
         }
     }
 }
@@ -113,22 +122,23 @@ pub fn lower_current_process() {
 /// Build a [`Cmd`] that runs `program` at lowered priority when `lower` is
 /// set, or at normal priority when not.
 ///
-/// The wrapper tool (`taskpolicy` on macOS, `ionice`/`nice` on Linux) applies
-/// the policy and then execs `program`, so policy is inherited by the child
-/// and its descendants. `taskpolicy` takes `program` as a positional arg (no
-/// `--` separator accepted); safe because callers pass `sh` or an absolute
-/// path. See the [module docs](self) for the full policy.
+/// The wrapper tool (`taskpolicy` on macOS; `nice`, plus `ionice`, on Linux)
+/// applies the policy and then execs `program`, so policy is inherited by
+/// the child and its descendants. See the [module docs](self) for the full
+/// policy.
 pub fn command(program: impl AsRef<OsStr>, lower: bool) -> Cmd {
     if !lower {
         return Cmd::new(program);
     }
     #[cfg(target_os = "macos")]
     {
-        Cmd::new("/usr/sbin/taskpolicy").arg("-b").arg(program)
+        Cmd::new("/usr/sbin/taskpolicy")
+            .args(["-c", "utility"])
+            .arg(program)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_low_priority_command(program.as_ref(), *HAS_IONICE)
+        low_priority_command(program.as_ref(), *HAS_IONICE)
     }
     #[cfg(not(unix))]
     {
@@ -136,11 +146,11 @@ pub fn command(program: impl AsRef<OsStr>, lower: bool) -> Cmd {
     }
 }
 
-/// Linux wrap: `ionice -c 3 -- nice -n 19 -- <program>` if `has_ionice`,
-/// else `nice -n 19 -- <program>`. Extracted so both branches are testable
+/// `ionice -c 3 -- nice -n 19 -- <program>` if `has_ionice`, else
+/// `nice -n 19 -- <program>`. Extracted so both branches are testable
 /// without depending on whether the runner has `ionice` installed.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_low_priority_command(program: &OsStr, has_ionice: bool) -> Cmd {
+fn low_priority_command(program: &OsStr, has_ionice: bool) -> Cmd {
     if has_ionice {
         Cmd::new("ionice")
             .args(["-c", "3", "--", "nice", "-n", "19", "--"])
@@ -189,26 +199,28 @@ mod tests {
         assert_eq!(argv(command("echo", false)), ("echo".into(), vec![]));
     }
 
+    /// Not `taskpolicy -b`: its I/O throttling stalls background work
+    /// indefinitely under sustained disk load (see the module docs).
     #[cfg(target_os = "macos")]
     #[test]
-    fn command_lower_wraps_in_taskpolicy() {
+    fn command_lower_wraps_in_taskpolicy_utility() {
         let (program, args) = argv(command("echo", true));
         assert_eq!(program, "/usr/sbin/taskpolicy");
-        assert_eq!(args, ["-b", "echo"]);
+        assert_eq!(args, ["-c", "utility", "echo"]);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn linux_wrap_with_ionice() {
-        let (program, args) = argv(linux_low_priority_command(OsStr::new("echo"), true));
+    fn wrap_with_ionice() {
+        let (program, args) = argv(low_priority_command(OsStr::new("echo"), true));
         assert_eq!(program, "ionice");
         assert_eq!(args, ["-c", "3", "--", "nice", "-n", "19", "--", "echo"]);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn linux_wrap_without_ionice() {
-        let (program, args) = argv(linux_low_priority_command(OsStr::new("echo"), false));
+    fn wrap_without_ionice() {
+        let (program, args) = argv(low_priority_command(OsStr::new("echo"), false));
         assert_eq!(program, "nice");
         assert_eq!(args, ["-n", "19", "--", "echo"]);
     }
