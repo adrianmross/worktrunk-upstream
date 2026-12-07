@@ -58,6 +58,6 @@ success: true
 exit_code: 0
 ----- stdout -----
 [33m▲[39m [33mBroken worktree @ [1m_REPO_.broken[22m[39m
-[107m [0m fatal: gitfile does not point to a valid repository: _REPO_.broken/.git
+[107m [0m fatal: not a git repository: (null)
 
 ----- stderr -----

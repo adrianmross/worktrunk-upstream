@@ -280,21 +280,6 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
         }
         ClaudeHook::SessionStart {} => {
             print_doctor_context(&project_dir);
-            if let Ok(findings) = Repository::at(&project_dir)
-                .and_then(|repo| crate::commands::step::doctor::diagnose(&repo))
-                && !findings.is_empty()
-            {
-                let lines: Vec<String> = findings.iter().map(|f| f.summary()).collect();
-                let _ = print_json(&serde_json::json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart",
-                        "additionalContext": format!(
-                            "wt step doctor found worktree problems in this repository:\n{}",
-                            lines.join("\n")
-                        ),
-                    }
-                }));
-            }
             Ok(())
         }
         ClaudeHook::PermissionRequest(request) => {

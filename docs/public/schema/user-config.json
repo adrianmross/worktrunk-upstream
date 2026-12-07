@@ -200,6 +200,13 @@
             "null"
           ]
         },
+        "short-codes": {
+          "description": "Give each worktree a short code (`co` for `chore/use-oauthlite`), shown\nbefore its branch name and accepted wherever a worktree is named, such\nas `wt switch co`. A code never changes once assigned.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "summary": {
           "description": "Enable LLM-generated branch summaries (picker tab 6 + list Summary column).\nRequires `[commit.generation] command` to be configured.",
           "type": [
@@ -713,6 +720,20 @@
     },
     "worktree-path": {
       "description": "Worktree path template",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "worktree-roots": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Where relative `worktree-path` templates resolve, chosen by repository\npath. Keys are globs over the repository path (`~` expands, `*` stays\nwithin one directory, `**` spans any); the first match wins. Values are\ntemplates taking the `worktree-path` variables except `branch`.",
+      "type": "object"
+    },
+    "wt-bin": {
+      "description": "The `wt` binary agents and hooks should run; `wt step doctor` warns\nwhen `PATH` or `WORKTRUNK_BIN` resolves to another one",
       "type": [
         "string",
         "null"
