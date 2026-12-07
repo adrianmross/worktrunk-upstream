@@ -63,8 +63,8 @@ fn cli_config_overrides() -> &'static [String] {
 // Re-export public types
 pub use merge::Merge;
 pub use path::{
-    config_path, config_path_for_display, default_config_path, require_config_path,
-    set_config_path, system_config_path,
+    config_path, config_path_for_display, config_path_override, default_config_path,
+    require_config_path, set_config_path, system_config_path,
 };
 pub use resolved::ResolvedConfig;
 pub use schema::valid_user_config_keys;
@@ -226,7 +226,7 @@ fn parse_worktrunk_env_vars() -> Vec<EnvVar> {
 /// names.
 fn migrate_env_overlay(overlay: toml::Table) -> toml::Table {
     let serialized = toml::to_string(&overlay).expect("env overlay serializes to TOML");
-    super::deprecation::migrate_content(&serialized)
+    super::deprecation::migrate_content(&serialized, ConfigFileKind::User)
         .parse::<toml::Table>()
         .expect("migrate_content returns valid TOML")
 }
@@ -619,6 +619,18 @@ pub struct UserConfig {
     )]
     pub worktree_path: Option<String>,
 
+    /// Where relative `worktree-path` templates resolve, chosen by repository
+    /// path. Keys are globs over the repository path (`~` expands, `*` stays
+    /// within one directory, `**` spans any); the first match wins. Values are
+    /// templates taking the `worktree-path` variables except `branch`.
+    #[serde(
+        rename = "worktree-roots",
+        default,
+        skip_serializing_if = "indexmap::IndexMap::is_empty"
+    )]
+    #[schemars(with = "std::collections::BTreeMap<String, String>")]
+    pub worktree_roots: indexmap::IndexMap<String, String>,
+
     /// Configuration for the `wt list` command
     #[serde(default, skip_serializing_if = "super::is_default")]
     pub list: sections::ListConfig,
@@ -889,7 +901,7 @@ impl UserConfig {
             // `migrate_content` returns the fragment unchanged when it is not
             // valid TOML, so the parse below still catches a malformed fragment
             // and drops the whole layer with an attributed warning.
-            let migrated = super::deprecation::migrate_content(raw);
+            let migrated = super::deprecation::migrate_content(raw, ConfigFileKind::User);
             match migrated.parse::<toml::Table>() {
                 Ok(fragment) => deep_merge_table(&mut overlay, fragment),
                 Err(err) => {
@@ -944,7 +956,7 @@ impl UserConfig {
     /// Load configuration from a TOML string for testing.
     #[cfg(test)]
     pub(crate) fn load_from_str(content: &str) -> Result<Self, ConfigError> {
-        let migrated = crate::config::deprecation::migrate_content(content);
+        let migrated = crate::config::deprecation::migrate_content(content, ConfigFileKind::User);
         let config: Self =
             toml::from_str(&migrated).map_err(|e| ConfigError::Message(e.to_string()))?;
         config.validate()?;
