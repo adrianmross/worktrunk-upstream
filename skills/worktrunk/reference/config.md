@@ -189,7 +189,7 @@ timeout-ms = 0     # Wall-clock budget for the entire collect phase; 0 disables
 ```
 
 `columns` selects and orders the columns the `wt list` table and the `wt switch`
-picker render; `--format json` ignores it and always emits every field. Omit it
+picker render; `--format json` ignores it. Omit it
 for the default set. It is meant to drive a per-invocation
 [alias](https://worktrunk.dev/extending/#aliases) (`wt --config-set 'list.columns=[…]' list`),
 giving a named view without disturbing the default `wt list`. A static setting
@@ -310,10 +310,11 @@ preview = true                   # Show the preview panel on open (Alt-p toggles
 
 ```toml
 [step.copy-ignored]
-exclude = []   # Additional excludes (e.g., [".cache/", ".turbo/"])
+exclude = []           # Additional excludes (e.g., [".cache/", ".turbo/"])
+reflink-only = false   # Skip copying when copy-on-write reflinks are not supported
 ```
 
-Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined.
+Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined; for `reflink-only`, user config overrides project config.
 
 ### User aliases
 
@@ -579,14 +580,15 @@ The first time the fragment is used (and whenever it changes), `wt` prompts the 
 
 ## Copy-ignored excludes
 
-Additional excludes for `wt step copy-ignored`:
+Additional excludes and copy-on-write settings for `wt step copy-ignored`:
 
 ```toml
 [step.copy-ignored]
 exclude = [".cache/", ".turbo/"]
+reflink-only = false   # Skip copying when copy-on-write reflinks are not supported
 ```
 
-Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined.
+Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined; for `reflink-only`, user config overrides project config.
 
 ## Project aliases
 

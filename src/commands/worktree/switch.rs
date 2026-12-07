@@ -581,6 +581,9 @@ fn resolve_base_ref(
     base: &str,
 ) -> anyhow::Result<(String, Option<(String, String)>)> {
     if let Some((ref_type, number, url_host)) = parse_ref_shortcut(base) {
+        // Fail closed on a malformed project config, as
+        // `resolve_ref_shortcut_target` does: `forge.platform` lives there.
+        repo.project_config()?;
         let forge = match ref_type {
             RefType::Pr => choose_pr_forge(repo)?,
             RefType::Mr => ForgeKind::GitLab,
@@ -1162,8 +1165,11 @@ fn execute_switch(
             branch,
             new_previous,
         } => {
+            // Compare the worktree containing the cwd, so running from a
+            // subdirectory of the target counts as already being there.
             let already_at_worktree = std::env::current_dir()
                 .ok()
+                .and_then(|current| repo.worktree_at(current).root().ok())
                 .is_some_and(|current| same_worktree_path(&current, &path));
 
             // Only update switch history when actually switching worktrees.
@@ -1886,11 +1892,12 @@ fn capture_switch_source(repo: &Repository, is_recovered: bool) -> (String, Stri
 /// its own copy of that call.
 ///
 /// The picker-vs-argument differences are field values, not separate code: the
-/// picker passes `verify: true`, `yes: false`, `suggestion_ctx: None`, and
-/// `shell_integration_binary: None`. It threads `execute` / `execute_args`
-/// through from `wt switch -x <cmd>` (no branch), and — like the argument path
-/// — captures the pre-switch source worktree, so a picked worktree runs the
-/// command and resolves its `{{ base }}` exactly as the argument path does.
+/// picker passes `suggestion_ctx: None` and `shell_integration_binary: None`.
+/// It threads `verify` / `yes` (`--no-hooks`, `--yes`) and `execute` /
+/// `execute_args` through from `wt switch` with no branch, and — like the
+/// argument path — captures the pre-switch source worktree, so a picked
+/// worktree runs the command and resolves its `{{ base }}` exactly as the
+/// argument path does.
 /// Source capture is no longer a divergence axis: both entry points always
 /// capture, with `is_recovered` the only thing that suppresses it.
 pub(crate) struct SwitchPipeline<'a> {
@@ -2299,6 +2306,8 @@ pub fn handle_switch_command(args: SwitchArgs, yes: bool) -> anyhow::Result<()> 
             args.format,
             args.execute.as_deref(),
             &args.execute_args,
+            verify,
+            yes,
         );
     };
 

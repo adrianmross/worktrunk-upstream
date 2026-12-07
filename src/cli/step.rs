@@ -381,7 +381,19 @@ Files are reflinked where the filesystem supports it: APFS (macOS), btrfs and XF
 | `cp -R` (full copy) | 2m | 14GB |
 | `cp -Rc` / `wt step copy-ignored` | 20s | ~0 |
 
-On ext4 and NTFS, which have no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`.
+On ext4 and NTFS, which have no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`. To skip copying on filesystems without reflinks (or across devices), set `reflink-only = true` in user config, per-project overrides, or `.config/wt.toml` — so a shared `post-start` hook can clone caches on APFS, btrfs, and XFS without writing a full copy on ext4 or NTFS:
+
+```toml
+# ~/.config/worktrunk/config.toml (or .config/wt.toml)
+[step.copy-ignored]
+reflink-only = true
+```
+
+Override for a single run with `--config-set`:
+
+```console
+$ wt step copy-ignored --config-set step.copy-ignored.reflink-only=true
+```
 
 Reflinks are per file (like `cp -Rc`), so copy time scales with file count.
 
@@ -675,6 +687,42 @@ $ wt step prune
         /// Output format
         #[arg(long, default_value = "text")]
         format: crate::cli::SwitchFormat,
+    },
+
+    /// \[experimental\] Report worktree health problems
+    ///
+    /// Lists stale entries, broken worktrees, stray directories, and coding-agent worktrees outside the `worktree-path` layout.
+    #[command(after_long_help = r#"## Examples
+
+Report problems in the current repository:
+
+```console
+$ wt step doctor
+```
+
+Report, then clear stale entries:
+
+```console
+$ wt step doctor --fix
+```
+
+## Checks
+
+- **Stale entry** — git lists the worktree as prunable, usually because its directory was deleted or moved; shows git's reason
+- **Broken worktree** — git can't read the worktree's `HEAD` commit, as with a broken `objects/info/alternates` or `.git` file
+- **Stray directory** — a directory named like this repository's worktrees, beside them, that no worktree is registered at
+- **Agent worktree** — a worktree under `.claude/worktrees/` or `.codex/`, or a leftover directory in `.claude/worktrees/`
+
+Registered agent worktrees move to their `worktree-path` location with `wt step relocate`; `wt config plugins claude install` has Claude Code create new ones there.
+
+## Fixing
+
+The report changes nothing. `--fix` also runs `git worktree prune`, which clears stale entries only. Stray and leftover directories are left for you to inspect and remove.
+"#)]
+    Doctor {
+        /// Clear stale entries with `git worktree prune`
+        #[arg(long)]
+        fix: bool,
     },
 
     /// \[experimental\] Move worktrees to expected paths
