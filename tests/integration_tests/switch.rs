@@ -6330,10 +6330,15 @@ fn test_switch_pr_forge_platform_invalid_bails(#[from(repo_with_remote)] repo: T
 
 /// Malformed project config must fail closed before `pr:` forge fallback.
 /// Otherwise an intended `forge.platform` override on an opaque/self-hosted
-/// remote can be ignored and route to the wrong CLI.
+/// remote can be ignored and route to the wrong CLI. `--base pr:N` chooses a
+/// forge the same way, and with `--no-hooks` nothing else reads the project
+/// config first.
 #[rstest]
+#[case::switch_target(&["switch", "pr:101"])]
+#[case::create_base(&["switch", "--create", "new", "--base", "pr:101", "--no-hooks"])]
 fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
     #[from(repo_with_remote)] repo: TestRepo,
+    #[case] args: &[&str],
 ) {
     repo.run_git(&[
         "remote",
@@ -6363,7 +6368,7 @@ fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
 
     let output = {
         let mut cmd = repo.wt_command();
-        cmd.args(["switch", "pr:101"]);
+        cmd.args(args);
         configure_mock_cli_env(&mut cmd, &mock_bin);
         cmd.output().unwrap()
     };
@@ -8841,6 +8846,39 @@ fn test_switch_already_at_preserves_history(repo: TestRepo) {
         &repo,
         &["-"],
         &feature_path,
+    );
+}
+
+/// Switching to the worktree the cwd is in counts as already being there even
+/// from a subdirectory, so it leaves `wt switch -` pointing at the real
+/// previous worktree.
+#[rstest]
+fn test_switch_already_at_from_subdirectory_preserves_history(mut repo: TestRepo) {
+    let feature = repo.add_worktree("feature");
+    let subdir = feature.join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+
+    // main -> feature records main as previous.
+    switch_json_path(&repo, repo.root_path(), &["feature"]);
+
+    let output = repo
+        .wt_command()
+        .args(["switch", "feature", "--no-cd", "--yes", "--format=json"])
+        .current_dir(&subdir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["action"], "already_at");
+
+    let back = switch_json_path(&repo, &subdir, &["-"]);
+    assert_eq!(
+        dunce::canonicalize(back).unwrap(),
+        dunce::canonicalize(repo.root_path()).unwrap()
     );
 }
 

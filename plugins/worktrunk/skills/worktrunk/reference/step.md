@@ -509,7 +509,19 @@ Files are reflinked where the filesystem supports it: APFS (macOS), btrfs and XF
 | `cp -R` (full copy) | 2m | 14GB |
 | `cp -Rc` / `wt step copy-ignored` | 20s | ~0 |
 
-On ext4 and NTFS, which have no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`.
+On ext4 and NTFS, which have no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`. To skip copying on filesystems without reflinks (or across devices), set `reflink-only = true` in user config, per-project overrides, or `.config/wt.toml` — so a shared `post-start` hook can clone caches on APFS, btrfs, and XFS without writing a full copy on ext4 or NTFS:
+
+```toml
+# ~/.config/worktrunk/config.toml (or .config/wt.toml)
+[step.copy-ignored]
+reflink-only = true
+```
+
+Override for a single run with `--config-set`:
+
+```console
+$ wt step copy-ignored --config-set step.copy-ignored.reflink-only=true
+```
 
 Reflinks are per file (like `cp -Rc`), so copy time scales with file count.
 
@@ -902,6 +914,14 @@ Move specific worktrees:
 ```console
 $ wt step relocate feature bugfix
 ```
+
+### Moving a repository
+
+After moving a repository or its parent directory with `mv`, run
+`wt step relocate` inside it. It reconnects Git's links to worktrees that
+moved along, then moves the rest to their expected paths.
+
+Each moved worktree runs its `post-switch` hooks at the new path.
 
 ### Swap handling
 
