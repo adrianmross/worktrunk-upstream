@@ -6330,10 +6330,15 @@ fn test_switch_pr_forge_platform_invalid_bails(#[from(repo_with_remote)] repo: T
 
 /// Malformed project config must fail closed before `pr:` forge fallback.
 /// Otherwise an intended `forge.platform` override on an opaque/self-hosted
-/// remote can be ignored and route to the wrong CLI.
+/// remote can be ignored and route to the wrong CLI. `--base pr:N` chooses a
+/// forge the same way, and with `--no-hooks` nothing else reads the project
+/// config first.
 #[rstest]
+#[case::switch_target(&["switch", "pr:101"])]
+#[case::create_base(&["switch", "--create", "new", "--base", "pr:101", "--no-hooks"])]
 fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
     #[from(repo_with_remote)] repo: TestRepo,
+    #[case] args: &[&str],
 ) {
     repo.run_git(&[
         "remote",
@@ -6363,7 +6368,7 @@ fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
 
     let output = {
         let mut cmd = repo.wt_command();
-        cmd.args(["switch", "pr:101"]);
+        cmd.args(args);
         configure_mock_cli_env(&mut cmd, &mock_bin);
         cmd.output().unwrap()
     };
@@ -8844,6 +8849,39 @@ fn test_switch_already_at_preserves_history(repo: TestRepo) {
     );
 }
 
+/// Switching to the worktree the cwd is in counts as already being there even
+/// from a subdirectory, so it leaves `wt switch -` pointing at the real
+/// previous worktree.
+#[rstest]
+fn test_switch_already_at_from_subdirectory_preserves_history(mut repo: TestRepo) {
+    let feature = repo.add_worktree("feature");
+    let subdir = feature.join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+
+    // main -> feature records main as previous.
+    switch_json_path(&repo, repo.root_path(), &["feature"]);
+
+    let output = repo
+        .wt_command()
+        .args(["switch", "feature", "--no-cd", "--yes", "--format=json"])
+        .current_dir(&subdir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["action"], "already_at");
+
+    let back = switch_json_path(&repo, &subdir, &["-"]);
+    assert_eq!(
+        dunce::canonicalize(back).unwrap(),
+        dunce::canonicalize(repo.root_path()).unwrap()
+    );
+}
+
 /// WORKTRUNK_FIRST_OUTPUT exits after execute_switch, before mismatch computation
 /// and output rendering. Used by time-to-first-output benchmarks.
 #[rstest]
@@ -9655,6 +9693,8 @@ fn test_switch_create_names_branch_left_by_failed_worktree_add(repo: TestRepo, #
     // directories would go is the portable way to fail git exactly there.
     repo.write_test_config(r#"worktree-path = "blocked/{{ branch | sanitize }}""#);
     fs::write(repo.root_path().join("blocked"), "not a directory").unwrap();
+    // Ignored, so the nested-path guard lets git reach the failure.
+    fs::write(repo.root_path().join(".gitignore"), "blocked\n").unwrap();
 
     let mut cmd = repo.wt_command();
     cmd.args(["switch", "--create", "stranded"]);
@@ -10045,4 +10085,48 @@ fn switch_existing_without_cd(mut repo: TestRepo, #[case] configured: bool) {
         assert!(fs::read_to_string(&cd_path).unwrap().is_empty());
     });
     assert!(feature.is_dir());
+}
+
+#[rstest]
+fn test_switch_create_refuses_template_nested_in_repo(repo: TestRepo) {
+    // A relative template resolves from the repo root, nesting the worktree
+    // inside the main checkout where it shows as untracked.
+    repo.write_test_config(r#"worktree-path = "{{ repo }}.{{ branch | sanitize }}""#);
+
+    let output = repo
+        .wt_command()
+        .args(["switch", "--create", "nested"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(
+        stderr.contains("worktree-path template resolves inside the repository")
+            && stderr.contains("repo.nested")
+            && stderr.contains(".gitignore"),
+        "stderr: {stderr}"
+    );
+    assert!(!repo.root_path().join("repo.nested").exists());
+    let worktrees = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!worktrees.contains("refs/heads/nested"), "{worktrees}");
+}
+
+#[rstest]
+fn test_switch_create_allows_ignored_template_nested_in_repo(repo: TestRepo) {
+    repo.write_test_config(r#"worktree-path = "{{ repo }}.{{ branch | sanitize }}""#);
+    fs::write(repo.root_path().join(".gitignore"), "/repo.*\n").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["switch", "--create", "nested"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(repo.root_path().join("repo.nested").exists());
 }
