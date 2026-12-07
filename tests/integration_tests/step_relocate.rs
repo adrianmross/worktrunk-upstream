@@ -2059,15 +2059,6 @@ fn test_relocate_moves_worktree_with_submodule(repo: TestRepo) {
     assert!(!list.contains("prunable"), "{list}");
 }
 
-/// A worktree with a running process inside stays put, in a dry run and a real
-/// one; once the process exits, a rerun moves it.
-#[cfg(unix)]
-#[rstest]
-fn test_relocate_skips_worktree_with_running_process(repo: TestRepo) {
-    use std::process::{Command, Stdio};
-
-    let parent = worktree_parent(&repo);
-    let wrong_path = parent.join("wrong-location");
 /// A second repository beside `repo`, with `feature` at a mismatched path.
 fn sibling_repo(repo: &TestRepo, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let parent = worktree_parent(repo);
@@ -2173,6 +2164,39 @@ fn test_relocate_adopts_nested_agent_worktree(repo: TestRepo) {
         "worktree",
         "add",
         "-b",
+        "worktree-foo",
+        agent_path.to_str().unwrap(),
+    ]);
+    fs::write(agent_path.join("scratch.txt"), "untracked").unwrap();
+    repo.run_git_in(&agent_path, &["branch", "-m", "feat/foo"]);
+
+    let output = make_snapshot_cmd(&repo, "step", &["relocate", "feat/foo"], None)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let expected = worktree_parent(&repo).join("repo.feat-foo");
+    assert!(expected.join("scratch.txt").exists());
+    assert!(!root.join(".claude/worktrees").exists());
+    assert!(root.join(".claude/settings.json").exists());
+}
+/// A worktree with a running process inside stays put, in a dry run and a real
+/// one; once the process exits, a rerun moves it.
+#[cfg(unix)]
+#[rstest]
+fn test_relocate_skips_worktree_with_running_process(repo: TestRepo) {
+    use std::process::{Command, Stdio};
+
+    let parent = worktree_parent(&repo);
+    let wrong_path = parent.join("wrong-location");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "-b",
         "feature",
         wrong_path.to_str().unwrap(),
     ]);
@@ -2218,23 +2242,4 @@ fn test_relocate_adopts_nested_agent_worktree(repo: TestRepo) {
     let stderr = relocate(&[]);
     assert!(!stderr.contains("Skipping"), "{stderr}");
     assert!(expected.exists() && !wrong_path.exists(), "{stderr}");
-        "worktree-foo",
-        agent_path.to_str().unwrap(),
-    ]);
-    fs::write(agent_path.join("scratch.txt"), "untracked").unwrap();
-    repo.run_git_in(&agent_path, &["branch", "-m", "feat/foo"]);
-
-    let output = make_snapshot_cmd(&repo, "step", &["relocate", "feat/foo"], None)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let expected = worktree_parent(&repo).join("repo.feat-foo");
-    assert!(expected.join("scratch.txt").exists());
-    assert!(!root.join(".claude/worktrees").exists());
-    assert!(root.join(".claude/settings.json").exists());
 }

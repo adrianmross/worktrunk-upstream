@@ -388,7 +388,7 @@ fn handle_step_command(
             format,
         } => step_relocate(branches, repos, dry_run, commit, clobber, format),
         StepCommand::Restore { branch, format } => step_restore(branch.as_deref(), yes, format),
-        StepCommand::Doctor { fix, format } => step_doctor(fix, format),
+        StepCommand::Doctor { repos, fix, format } => step_doctor(repos, fix, format),
         StepCommand::Tether { command } => step_tether(&command, working_dir.as_deref()),
         StepCommand::External(args) => commands::step_alias(args, yes),
     }
