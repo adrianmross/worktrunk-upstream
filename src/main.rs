@@ -685,6 +685,7 @@ fn handle_list_command(args: ListArgs) -> anyhow::Result<()> {
                 args.branches,
                 args.remotes,
                 args.full,
+                args.minimal,
                 flag_pair(args.progressive, args.no_progressive),
             )
         }
@@ -703,6 +704,8 @@ fn handle_select_command(branches: bool, remotes: bool) -> anyhow::Result<()> {
         SwitchFormat::Text,
         None,
         &[],
+        true,
+        false,
     )
 }
 
